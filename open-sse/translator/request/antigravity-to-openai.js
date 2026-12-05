@@ -84,32 +84,55 @@ export function antigravityToOpenAIRequest(model, body, stream) {
   return result;
 }
 
-// Recursively convert Antigravity schema types (OBJECT, STRING, etc.) to lowercase
-// and strip unsupported fields like enumDescriptions
+// Recursively convert Antigravity schema types to lowercase, strip unsupported
+// fields like enumDescriptions, and decode ProtoJSON representations:
+// 1. Uppercase type names ("OBJECT" → "object").
+// 2. Protobuf Type enum integers (google.ai.generativelanguage.v1beta.Schema.Type:
+//    1=STRING, 2=NUMBER, 3=INTEGER, 4=BOOLEAN, 5=ARRAY, 6=OBJECT). The IDE sends
+//    these raw; strict downstreams (Meta/Codex/Anthropic) reject them
+//    ("3 is not valid under any of the schemas listed in the 'anyOf' keyword").
+//    Ref: decolua/9router#5081.
+// 3. String-encoded numeric constraints ("minLength": "1" → 1): the Schema proto
+//    declares these as int64, which ProtoJSON encodes as JSON strings.
+const SCHEMA_TYPE_ENUM = { 1: "string", 2: "number", 3: "integer", 4: "boolean", 5: "array", 6: "object" };
+const SCHEMA_INT_KEYS = new Set([
+  "minLength", "maxLength", "minItems", "maxItems",
+  "minProperties", "maxProperties", "minContains", "maxContains",
+]);
+const SCHEMA_NUMERIC_KEYS = new Set([
+  "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+]);
+// Value keys, not subschemas — never recurse into these.
+const SCHEMA_VALUE_KEYS = new Set(["enum", "const", "default", "examples"]);
 function normalizeSchemaTypes(schema) {
   if (!schema || typeof schema !== "object") return schema;
 
   const result = Array.isArray(schema) ? [...schema] : { ...schema };
 
-
   if (typeof result.type === "string") {
     result.type = result.type.toLowerCase();
+  } else if (typeof result.type === "number" && SCHEMA_TYPE_ENUM[result.type]) {
+    result.type = SCHEMA_TYPE_ENUM[result.type];
   }
 
   // Strip enumDescriptions — not supported by upstream APIs
   delete result.enumDescriptions;
 
-
-  if (result.properties) {
-    const normalized = {};
-    for (const [key, val] of Object.entries(result.properties)) {
-      normalized[key] = normalizeSchemaTypes(val);
+  for (const [key, val] of Object.entries(result)) {
+    if (SCHEMA_VALUE_KEYS.has(key)) continue;
+    if (typeof val === "string" && (SCHEMA_INT_KEYS.has(key) || SCHEMA_NUMERIC_KEYS.has(key))) {
+      if (/^-?\d+(\.\d+)?$/.test(val)) {
+        const num = Number(val);
+        // Preserve unsafe integers as strings instead of silently rounding.
+        // exclusiveMinimum/Maximum booleans (draft-04) are not strings — untouched.
+        if (Number.isSafeInteger(num) || !Number.isInteger(num)) result[key] = num;
+      }
+      continue;
     }
-    result.properties = normalized;
-  }
-
-  if (result.items) {
-    result.items = normalizeSchemaTypes(result.items);
+    if (val !== null && typeof val === "object") {
+      if (Array.isArray(val)) result[key] = val.map((v) => normalizeSchemaTypes(v));
+      else result[key] = normalizeSchemaTypes(val);
+    }
   }
 
   return result;
