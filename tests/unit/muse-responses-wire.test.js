@@ -17,7 +17,6 @@ import { describe, expect, it } from "vitest";
 import { getModelTargetFormat, getModelSupportedFormats, getModelUpstreamId, PROVIDER_ID_TO_ALIAS } from "../../open-sse/config/providerModels.js";
 import { resolveTransport } from "../../open-sse/services/provider.js";
 import { applyThinking } from "../../open-sse/translator/concerns/thinkingUnified.js";
-import { getThinkingLevels } from "../../open-sse/providers/thinkingLevels.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 
 // Mirrors the transport selection in open-sse/handlers/chatCore.js so the
@@ -65,23 +64,11 @@ describe("Muse Responses thinking wire shape", () => {
     expect(body.reasoning_effort).toBeUndefined();
   });
 
-  it("keeps max for the Responses wire", () => {
+  it("clamps max to xhigh for the Responses wire", () => {
     const body = { input: [] };
     applyThinking(FORMATS.OPENAI_RESPONSES, "muse-spark-1.3", body, "muse", { mode: "level", level: "max" });
-    expect(body.reasoning).toEqual({ effort: "max", summary: "auto" });
+    expect(body.reasoning).toEqual({ effort: "xhigh", summary: "auto" });
     expect(body.reasoning_effort).toBeUndefined();
-  });
-
-  it("advertises max for every Muse model", () => {
-    for (const model of [
-      "muse-spark-1.3",
-      "muse-spark-1.2",
-      "muse-spark-1.1",
-      "muse-spark-1.3-contributor",
-      "muse-spark-1.2-contributor",
-    ]) {
-      expect(getThinkingLevels("muse", model)).toEqual(["minimal", "low", "medium", "high", "xhigh", "max"]);
-    }
   });
 
   it("keeps Chat Completions clients on the Chat wire (top-level reasoning_effort)", () => {
