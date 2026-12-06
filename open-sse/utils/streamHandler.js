@@ -79,7 +79,12 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
         return;
       }
 
-      logStream("✗", `ERROR: ${error.message}${error.stack ? `\n    ${error.stack}` : ""}`, true);
+      const causeCode = error?.cause?.code;
+      const causeMsg = error?.cause?.message;
+      const causeStr = causeCode || causeMsg
+        ? ` (cause: ${[causeCode, causeMsg].filter(Boolean).join(": ")})`
+        : "";
+      logStream("✗", `ERROR: ${error.message}${causeStr}${error.stack ? `\n    ${error.stack}` : ""}`, true);
       onError?.(error);
     },
 
@@ -145,6 +150,7 @@ export function createDisconnectAwareStream(transformStream, streamController, o
         const code = error?.code || error?.cause?.code || "";
         const isNetworkClose =
           error.name === "AbortError" ||
+          msg === "terminated" ||
           msg.includes("aborted") ||
           msg.includes("socket hang up") ||
           msg.includes("ECONNRESET") ||
@@ -153,7 +159,8 @@ export function createDisconnectAwareStream(transformStream, streamController, o
           code === "ECONNRESET" ||
           code === "ETIMEDOUT" ||
           code === "EPIPE" ||
-          code === "UND_ERR_SOCKET";
+          code === "UND_ERR_SOCKET" ||
+          code === "UND_ERR_BODY_TIMEOUT";
 
         // Graceful close on network/abort, or when a structured terminal is available
         // (Responses passthrough prefers response.failed + [DONE] over a raw transport error)

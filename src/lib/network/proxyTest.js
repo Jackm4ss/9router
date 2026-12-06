@@ -1,7 +1,9 @@
-import { ProxyAgent, fetch as undiciFetch } from "undici";
+import { fetch as undiciFetch } from "undici";
+import { createProxyDispatcher } from "open-sse/utils/proxyFetch.js";
+import { resolveProxyExitIp, resolveDirectExitIp } from "open-sse/utils/proxyExitIp.js";
 
 const DEFAULT_TEST_URL = "https://google.com/";
-const DEFAULT_TIMEOUT_MS = 8000;
+const DEFAULT_TIMEOUT_MS = 15000;
 
 function getErrorMessage(err) {
   if (!err) return "Unknown error";
@@ -25,7 +27,14 @@ function normalizeString(value) {
   return String(value).trim();
 }
 
-export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs } = {}) {
+export async function testProxyUrl({
+  proxyUrl,
+  testUrl,
+  timeoutMs,
+  insecure = false,
+  exitIpProbeUrls = null,
+  directIpProbeUrls = null,
+} = {}) {
   const normalizedProxyUrl = normalizeString(proxyUrl);
   if (!normalizedProxyUrl) {
     return { ok: false, status: 400, error: "proxyUrl is required" };
@@ -42,7 +51,14 @@ export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs } = {}) {
 
   try {
     try {
-      dispatcher = new ProxyAgent({ uri: normalizedProxyUrl });
+      dispatcher = await createProxyDispatcher(normalizedProxyUrl, {
+        insecure,
+        forceFreshSocket: true,
+        connectTimeoutMs: normalizedTimeoutMs,
+      });
+      if (!dispatcher) {
+        throw new Error("Empty proxy URL");
+      }
     } catch (err) {
       return {
         ok: false,
@@ -65,12 +81,36 @@ export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs } = {}) {
         },
       });
 
+      const elapsedMs = Date.now() - startedAt;
+      let exitIp = null;
+      let directIp = null;
+      if (res.ok) {
+        const probeTimeout = Math.min(normalizedTimeoutMs, 6000);
+        const [pIp, dIp] = await Promise.all([
+          resolveProxyExitIp(normalizedProxyUrl, {
+            force: true,
+            timeoutMs: probeTimeout,
+            probeUrls: exitIpProbeUrls,
+            createDispatcher: (url, opts) => createProxyDispatcher(url, { ...opts, insecure }),
+          }).catch(() => null),
+          resolveDirectExitIp({
+            timeoutMs: Math.min(probeTimeout, 4000),
+            probeUrls: directIpProbeUrls,
+          }).catch(() => null),
+        ]);
+        exitIp = pIp;
+        directIp = dIp;
+      }
+
       return {
         ok: res.ok,
         status: res.status,
         statusText: res.statusText,
         url: normalizedTestUrl,
-        elapsedMs: Date.now() - startedAt,
+        elapsedMs,
+        exitIp,
+        directIp,
+        masked: exitIp ? (!directIp || exitIp !== directIp) : null,
       };
     } catch (err) {
       const message =

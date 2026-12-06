@@ -5,6 +5,7 @@ import {
   getProxyPoolById,
   updateProxyPool,
 } from "@/models";
+import { evictProxyDispatcher } from "open-sse/utils/proxyFetch.js";
 
 function normalizeProxyPoolUpdate(body = {}) {
   const updates = {};
@@ -84,6 +85,12 @@ export async function PUT(request, { params }) {
     }
 
     const updated = await updateProxyPool(id, normalized.updates);
+    if (existing.proxyUrl) {
+      evictProxyDispatcher(existing.proxyUrl);
+    }
+    if (updated?.proxyUrl && updated.proxyUrl !== existing.proxyUrl) {
+      evictProxyDispatcher(updated.proxyUrl);
+    }
     return NextResponse.json({ proxyPool: updated });
   } catch (error) {
     console.log("Error updating proxy pool:", error);
@@ -115,6 +122,9 @@ export async function DELETE(request, { params }) {
     }
 
     await deleteProxyPool(id);
+    if (existing.proxyUrl) {
+      evictProxyDispatcher(existing.proxyUrl);
+    }
     return NextResponse.json({ success: true });
   } catch (error) {
     console.log("Error deleting proxy pool:", error);

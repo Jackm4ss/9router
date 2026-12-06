@@ -51,6 +51,7 @@ export async function POST(request, { params }) {
     await updateProxyPool(id, {
       testStatus: result.ok ? "active" : "error",
       lastTestedAt: now,
+      lastExitIp: result.ok ? (result.exitIp || null) : null,
       lastError: result.ok ? null : (result.error || `Proxy test failed with status ${result.status}`),
       isActive: result.ok,
     });
@@ -61,6 +62,9 @@ export async function POST(request, { params }) {
       statusText: result.statusText || null,
       error: result.error || null,
       elapsedMs: result.elapsedMs || 0,
+      exitIp: result.exitIp || null,
+      directIp: result.directIp || null,
+      masked: result.masked ?? null,
       testedAt: now,
     });
   } catch (error) {

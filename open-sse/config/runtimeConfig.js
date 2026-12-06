@@ -76,9 +76,58 @@ export const DEFAULT_KEEPALIVE_TIMEOUT_MS = 4 * 1000;
 export const FRESH_RETRY_KEEPALIVE_TIMEOUT_MS = 1;
 export const FETCH_KEEPALIVE_TIMEOUT_MS = envMs("FETCH_KEEPALIVE_TIMEOUT_MS", DEFAULT_KEEPALIVE_TIMEOUT_MS);
 
+// Proxy transport tuning:
+// - TCP keep-alive probes every 10s (vs Node/undici's 60s default) prevent residential
+//   proxy gateways and NAT routers from dropping silent SSE reasoning streams at ~30s.
+// - SOCKS handshake/CONNECT timeout defaults to 20s (vs undici's hardcoded 5s) so slower
+//   residential exit nodes don't spuriously time out during peer allocation.
+// - Body timeout stays safely above STREAM_STALL_TIMEOUT_MS so undici doesn't cut off
+//   long streams ahead of 9Router's own stall watchdog.
+export const PROXY_TCP_KEEPALIVE_MS = envMs("PROXY_TCP_KEEPALIVE_MS", 10 * 1000);
+export const PROXY_CONNECT_TIMEOUT_MS = envMs("PROXY_CONNECT_TIMEOUT_MS", 20 * 1000);
+export const PROXY_BODY_TIMEOUT_MS = Math.max(300 * 1000, STREAM_STALL_TIMEOUT_MS + 60 * 1000);
+
 export function resolveKeepAliveTimeouts() {
   const timeout = envMs("FETCH_KEEPALIVE_TIMEOUT_MS", DEFAULT_KEEPALIVE_TIMEOUT_MS);
   return { keepAliveTimeout: timeout, keepAliveMaxTimeout: timeout };
+}
+
+function isLoopbackProxyHost(proxyUrl) {
+  try {
+    const rawHost = new URL(String(proxyUrl)).hostname.toLowerCase();
+    const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host.startsWith("127.");
+  } catch {
+    return false;
+  }
+}
+
+// Remote proxies (especially rotating residential gateways) drop idle tunnels aggressively
+// and can pin multiple accounts onto the same aging exit node if sockets are pooled.
+// Default remote proxies to fresh per-request tunnels (1ms idle TTL) while keeping capped
+// 4s reuse for local loopback proxies (e.g. Clash/v2ray on 127.0.0.1). Override with
+// PROXY_KEEPALIVE_TIMEOUT_MS if needed.
+export function resolveProxyKeepAliveTimeouts(proxyUrl, forceFreshSocket = false) {
+  if (forceFreshSocket) {
+    return {
+      keepAliveTimeout: FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
+      keepAliveMaxTimeout: FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
+    };
+  }
+  const explicitRaw = process.env.PROXY_KEEPALIVE_TIMEOUT_MS;
+  if (explicitRaw != null && explicitRaw !== "") {
+    const parsed = parseInt(explicitRaw, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return { keepAliveTimeout: parsed, keepAliveMaxTimeout: parsed };
+    }
+  }
+  if (isLoopbackProxyHost(proxyUrl)) {
+    return resolveKeepAliveTimeouts();
+  }
+  return {
+    keepAliveTimeout: FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
+    keepAliveMaxTimeout: FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
+  };
 }
 
 // Escape hatch: FETCH_FRESH_RETRY=off disables the transport-level replay, leaving only the
@@ -88,13 +137,21 @@ export function isFreshSocketReplayEnabled() {
   return !(raw === "off" || raw === "0" || raw === "false" || raw === "no");
 }
 
-// Dead keep-alive sockets surface as these codes/substrings; DNS, connect-refused and TLS
-// failures are excluded so a real unreachable host is never mistaken for a stale socket.
+// Dead keep-alive sockets and transient pre-connect SOCKS tunnel failures surface as these
+// codes/substrings; DNS, connect-refused, auth and TLS failures are excluded so real
+// unreachable hosts or bad proxy credentials are never mistaken for a stale/dead peer.
 export const STALE_SOCKET_ERROR_CODES = new Set([
   "UND_ERR_SOCKET",
   "ECONNRESET",
   "EPIPE",
   "UND_ERR_HEADERS_TIMEOUT",
+  "SOCKS_TIMEOUT",
+  "SOCKS_TUNNEL_CLOSED",
+  "SOCKS5_REPLY_1", // General SOCKS server failure (common on rotating residential peer drops)
+  "SOCKS5_REPLY_3", // Network unreachable on exit peer
+  "SOCKS5_REPLY_4", // Host unreachable on exit peer
+  "SOCKS5_REPLY_5", // Connection refused on exit peer
+  "SOCKS5_REPLY_6", // TTL expired on exit peer
 ]);
 
 export const NON_STALE_SOCKET_ERROR_CODES = new Set([
@@ -105,6 +162,11 @@ export const NON_STALE_SOCKET_ERROR_CODES = new Set([
   "ENETUNREACH",
   "UND_ERR_CONNECT_TIMEOUT",
   "UND_ERR_INVALID_ARG",
+  "SOCKS5_AUTH_FAILED",
+  "SOCKS5_AUTH_REJECTED",
+  "SOCKS5_AUTH_METHOD",
+  "SOCKS5_VERSION",
+  "SOCKS4_REJECTED",
 ]);
 
 // Deliberately excludes a bare "fetch failed": with no error code the upstream may already

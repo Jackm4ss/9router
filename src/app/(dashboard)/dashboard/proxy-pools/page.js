@@ -189,7 +189,16 @@ export default function ProxyPoolsPage() {
       }
 
       await fetchProxyPools();
-      notify.success(data.ok ? "Proxy test passed" : "Proxy test failed");
+      if (data.ok) {
+        const ipNote = data.exitIp
+          ? data.directIp && data.exitIp === data.directIp
+            ? ` · Exit IP matches direct (${data.exitIp})`
+            : ` · Exit IP: ${data.exitIp}`
+          : "";
+        notify.success(`Proxy test passed${ipNote}`);
+      } else {
+        notify.error(data.error || "Proxy test failed");
+      }
     } catch (error) {
       console.log("Error testing proxy pool:", error);
       notify.error("Failed to test proxy");
@@ -824,6 +833,7 @@ export default function ProxyPoolsPage() {
                   ) : null}
                   <p className="text-[11px] text-text-muted mt-1">
                     Last tested: {formatDateTime(pool.lastTestedAt)}
+                    {pool.lastExitIp ? ` · Exit IP: ${pool.lastExitIp}` : ""}
                     {pool.lastError ? ` · ${pool.lastError}` : ""}
                   </p>
                   </div>
@@ -1148,7 +1158,8 @@ export default function ProxyPoolsPage() {
             label="Proxy URL"
             value={formData.proxyUrl}
             onChange={(e) => setFormData((prev) => ({ ...prev, proxyUrl: e.target.value }))}
-            placeholder="http://127.0.0.1:7897"
+            placeholder="http://user:pass@host:8080 or socks5://user:pass@host:1080"
+            hint="Supports http://, https://, socks5://, socks5h://, socks4://, socks4a://. For residential proxies with long streaming models, sticky sessions are recommended."
           />
           <Input
             label="No Proxy"

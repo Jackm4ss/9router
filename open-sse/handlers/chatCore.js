@@ -35,6 +35,13 @@ import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
 import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
+import {
+  getCachedProxyExitIp,
+  getCachedDirectExitIp,
+  resolveProxyExitIp,
+  resolveDirectExitIp,
+  formatExitIpStatus,
+} from "../utils/proxyExitIp.js";
 
 /**
  * Core chat handler - shared between SSE and Worker
@@ -362,6 +369,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     log, provider, model, reqTag
   });
 
+  let lastProxyRoute = null;
+  let resolvedProxyExitIp = null;
+  let resolvedDirectExitIp = getCachedDirectExitIp();
+  let exitIpProbePromise = null;
+
   const proxyOptions = {
     connectionProxyEnabled: credentials?.providerSpecificData?.connectionProxyEnabled === true,
     connectionProxyUrl: credentials?.providerSpecificData?.connectionProxyUrl || "",
@@ -371,6 +383,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     // honored on the Cursor AgentService h2 path and in proxyFetch (#4333).
     proxyPoolId: credentials?.providerSpecificData?.connectionProxyPoolId || null,
     strictProxy: credentials?.providerSpecificData?.strictProxy === true,
+    onProxyRoute: (route) => {
+      lastProxyRoute = route;
+    },
   };
 
   if (proxyOptions.vercelRelayUrl) {
@@ -391,13 +406,79 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
     const poolId = credentials?.providerSpecificData?.connectionProxyPoolId || "none";
     const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
-    log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | pool=${poolId} | url=${maskedProxyUrl}`);
+    const strictStr = proxyOptions.strictProxy ? "on" : "off";
+    resolvedProxyExitIp = getCachedProxyExitIp(proxyOptions.connectionProxyUrl);
+    const cachedExitStr = resolvedProxyExitIp
+      ? ` | ${formatExitIpStatus({ exitIp: resolvedProxyExitIp, directIp: resolvedDirectExitIp })}`
+      : "";
+    log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | pool=${poolId} | url=${maskedProxyUrl} | strict=${strictStr}${cachedExitStr}`);
+
+    // Probe proxy exit IP + direct IP in parallel (non-blocking, zero latency added to chat)
+    const directProbe = resolveDirectExitIp().then((ip) => {
+      if (ip) resolvedDirectExitIp = ip;
+      return ip;
+    });
+    const proxyProbe = resolveProxyExitIp(proxyOptions.connectionProxyUrl).then((ip) => {
+      if (ip) resolvedProxyExitIp = ip;
+      return ip;
+    });
+    exitIpProbePromise = Promise.all([proxyProbe, directProbe]).then(([exitIp, directIp]) => ({
+      exitIp,
+      directIp,
+    }));
   }
 
   if (proxyOptions.connectionProxyEnabled && proxyOptions.connectionNoProxy) {
     const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
     log?.debug?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | no_proxy=${proxyOptions.connectionNoProxy}`);
   }
+
+  const logVerifiedProxyRoute = (route) => {
+    if (!route) return;
+    const strictStr = route.strictProxy ? "on" : "off";
+    if (route.mode === "direct-fallback") {
+      log?.warn?.(
+        "PROXY",
+        `DIRECT FALLBACK (LEAKED!) | ${provider.toUpperCase()} | ${model} | proxy=${route.proxy} | reason=${route.error || "unknown"} | directIP=${resolvedDirectExitIp || "unknown"}`
+      );
+      return;
+    }
+    if (route.mode === "no-proxy-bypass") {
+      log?.warn?.(
+        "PROXY",
+        `BYPASSED (no_proxy) | ${provider.toUpperCase()} | ${model} | target=${route.target} | directIP=${resolvedDirectExitIp || "unknown"}`
+      );
+      return;
+    }
+    if (route.mode === "proxy" || route.mode === "adapter") {
+      const emitExitStatus = (exitIp, directIp) => {
+        if (exitIp && directIp && exitIp === directIp) {
+          log?.warn?.(
+            "PROXY",
+            `POSSIBLE LEAK (exitIP == directIP) | ${provider.toUpperCase()} | ${model} | via=${route.proxy} (${route.transport}) | exitIP=${exitIp} | strict=${strictStr}`
+          );
+        } else {
+          log?.info?.(
+            "PROXY",
+            `VERIFIED | ${provider.toUpperCase()} | ${model} | via=${route.proxy} (${route.transport}) | ${formatExitIpStatus({ exitIp, directIp })} | strict=${strictStr}`
+          );
+        }
+      };
+
+      if (resolvedProxyExitIp || !exitIpProbePromise) {
+        emitExitStatus(resolvedProxyExitIp, resolvedDirectExitIp);
+      } else {
+        // Probe still in flight (fast TTFT): log verified tunnel now, then log exit IP as soon as probe settles
+        log?.info?.(
+          "PROXY",
+          `VERIFIED | ${provider.toUpperCase()} | ${model} | via=${route.proxy} (${route.transport}) | exitIP=probing... | strict=${strictStr}`
+        );
+        exitIpProbePromise.then(({ exitIp, directIp }) => {
+          if (exitIp) emitExitStatus(exitIp, directIp);
+        }).catch(() => {});
+      }
+    }
+  };
 
   // Execute request
   let providerResponse, providerUrl, providerHeaders, finalBody;
@@ -422,6 +503,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     providerHeaders = result.headers;
     finalBody = result.transformedBody;
     providerResponseFormat = result.responseFormat || targetFormat;
+    logVerifiedProxyRoute(lastProxyRoute);
     const renamedToolNames = takeRenamedToolNames(translatedBody);
     if (renamedToolNames?.size) {
       toolNameMap = new Map([...(toolNameMap || []), ...renamedToolNames]);

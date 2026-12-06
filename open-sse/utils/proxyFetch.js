@@ -2,14 +2,20 @@ import { Readable } from "stream";
 import {
   MEMORY_CONFIG,
   FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
+  PROXY_TCP_KEEPALIVE_MS,
+  PROXY_CONNECT_TIMEOUT_MS,
+  PROXY_BODY_TIMEOUT_MS,
   STALE_SOCKET_ERROR_CODES,
   NON_STALE_SOCKET_ERROR_CODES,
   STALE_SOCKET_ERROR_SUBSTRINGS,
   resolveKeepAliveTimeouts,
+  resolveProxyKeepAliveTimeouts,
   isFreshSocketReplayEnabled,
 } from "../config/runtimeConfig.js";
 import { dbg } from "./debugLog.js";
 import { ensureClaudeCliVersion, applyClaudeCliVersion } from "./claudeCliVersion.js";
+import { isSocksProxyUrl, createSocksDispatcher } from "./socksDispatcher.js";
+import { clearProxyExitIpCache } from "./proxyExitIp.js";
 
 const CLAUDE_UA_PROBE = /claude-cli\/\d/;
 function hasClaudeCliHeader(headers) {
@@ -300,7 +306,45 @@ function buildConnectOptions(insecure) {
 
 function evictOldest(cacheMap) {
   if (cacheMap.size >= MEMORY_CONFIG.proxyDispatchersMaxSize) {
-    cacheMap.delete(cacheMap.keys().next().value);
+    const oldestKey = cacheMap.keys().next().value;
+    const oldest = cacheMap.get(oldestKey);
+    cacheMap.delete(oldestKey);
+    oldest?.close?.().catch?.(() => {});
+  }
+}
+
+function describeProxyTransport(proxyUrl) {
+  try {
+    const proto = new URL(String(proxyUrl)).protocol.toLowerCase();
+    if (proto === "socks:" || proto === "socks5:") return "socks5";
+    if (proto === "socks5h:") return "socks5h";
+    if (proto === "socks4:") return "socks4";
+    if (proto === "socks4a:") return "socks4a";
+    if (proto === "https:") return "https-proxy";
+    return "http-proxy";
+  } catch {
+    return "http-proxy";
+  }
+}
+
+function notifyProxyRoute(proxyOptions, route) {
+  try {
+    proxyOptions?.onProxyRoute?.(route);
+  } catch {
+    // Observability callback must never break requests
+  }
+}
+
+export function evictProxyDispatcher(proxyUrl) {
+  const normalized = normalizeProxyUrl(proxyUrl);
+  if (!normalized) return;
+  clearProxyExitIpCache(normalized);
+  const prefix = `${normalized}::`;
+  for (const [key, dispatcher] of proxyDispatchers.entries()) {
+    if (key.startsWith(prefix)) {
+      proxyDispatchers.delete(key);
+      dispatcher?.close?.().catch?.(() => {});
+    }
   }
 }
 
@@ -313,6 +357,7 @@ async function getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAlive
     connect: buildConnectOptions(insecure),
     keepAliveTimeout,
     keepAliveMaxTimeout,
+    bodyTimeout: PROXY_BODY_TIMEOUT_MS,
   });
   directDispatchers.set(key, agent);
   return agent;
@@ -344,6 +389,59 @@ export function getFreshRetryDispatcher(insecure = false) {
 }
 
 /**
+ * Create an undici-compatible dispatcher for an HTTP/HTTPS or SOCKS proxy URL.
+ * Routes SOCKS schemes (socks/socks5/socks5h/socks4/socks4a) through our native
+ * Agent-backed SOCKS connector instead of undici's experimental Socks5ProxyAgent,
+ * and configures aggressive TCP keep-alive + clamped HTTP keep-alive for proxies.
+ */
+export async function createProxyDispatcher(proxyUrl, {
+  insecure = false,
+  forceFreshSocket = false,
+  connectTimeoutMs = PROXY_CONNECT_TIMEOUT_MS,
+  tcpKeepAliveMs = PROXY_TCP_KEEPALIVE_MS,
+} = {}) {
+  const normalized = normalizeProxyUrl(proxyUrl);
+  if (!normalized) return null;
+
+  const { keepAliveTimeout, keepAliveMaxTimeout } = resolveProxyKeepAliveTimeouts(normalized, forceFreshSocket);
+  const requestTls = {
+    ecdhCurve: TLS_ECDH_CURVE,
+    keepAlive: true,
+    keepAliveInitialDelay: tcpKeepAliveMs,
+    ...(insecure ? { rejectUnauthorized: false } : {}),
+  };
+
+  if (isSocksProxyUrl(normalized)) {
+    return createSocksDispatcher(normalized, {
+      requestTls,
+      keepAliveTimeout,
+      keepAliveMaxTimeout,
+      bodyTimeout: PROXY_BODY_TIMEOUT_MS,
+      tcpKeepAliveMs,
+      connectTimeoutMs,
+      eyeballsConnect: EYEBALLS_CONNECT,
+    });
+  }
+
+  const { ProxyAgent } = await import("undici");
+  return new ProxyAgent({
+    uri: normalized,
+    // ProxyAgent passes `proxyTls` (not `connect`) to its proxy connector; keep
+    // happy eyeballs + aggressive TCP keep-alive probes active on the tunnel socket.
+    proxyTls: {
+      ...EYEBALLS_CONNECT,
+      keepAlive: true,
+      keepAliveInitialDelay: tcpKeepAliveMs,
+      timeout: connectTimeoutMs,
+    },
+    requestTls,
+    keepAliveTimeout,
+    keepAliveMaxTimeout,
+    bodyTimeout: PROXY_BODY_TIMEOUT_MS,
+  });
+}
+
+/**
  * Create proxy or direct dispatcher lazily (undici-compatible).
  * Always returns a dispatcher — the direct path needs the custom Agent too,
  * otherwise the default global agent's ClientHello gets RST-ed by DPI.
@@ -354,18 +452,12 @@ async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = fals
     return forceFreshSocket ? getFreshRetryDispatcher(insecure) : getDirectDispatcher(insecure);
   }
 
-  const key = `${normalized}::${insecure ? "insecure" : "secure"}`;
+  const { keepAliveTimeout, keepAliveMaxTimeout } = resolveProxyKeepAliveTimeouts(normalized, forceFreshSocket);
+  const mode = forceFreshSocket ? "fresh" : "default";
+  const key = `${normalized}::${insecure ? "insecure" : "secure"}::${mode}::${keepAliveTimeout}::${keepAliveMaxTimeout}`;
   if (!proxyDispatchers.has(key)) {
-    // Evict oldest entry if max size reached
-    if (proxyDispatchers.size >= MEMORY_CONFIG.proxyDispatchersMaxSize) {
-      proxyDispatchers.delete(proxyDispatchers.keys().next().value);
-    }
-    const { ProxyAgent } = await import("undici");
-    const dispatcher = new ProxyAgent({
-      uri: normalized,
-      connect: EYEBALLS_CONNECT,
-      requestTls: { ecdhCurve: TLS_ECDH_CURVE, ...(insecure ? { rejectUnauthorized: false } : {}) },
-    });
+    evictOldest(proxyDispatchers);
+    const dispatcher = await createProxyDispatcher(normalized, { insecure, forceFreshSocket });
     proxyDispatchers.set(key, dispatcher);
   }
 
@@ -395,12 +487,13 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
       return await rawFetch(url, { ...options, dispatcher: insecureDispatcher });
     }
 
-    // Stale keep-alive recovery: a pooled socket died before returning headers. Replay
-    // once on the fresh-socket dispatcher instead of waiting out the connect timeout.
+    // Stale keep-alive / dead proxy tunnel recovery: a pooled socket or rotating
+    // residential exit peer died before returning headers. Replay once on a fresh
+    // socket (through the same proxy if configured) instead of leaking to direct
+    // or waiting out the connect timeout.
     if (
-      !proxyUrl
-      && !forceFreshSocket
-      && !options.directFetch
+      !forceFreshSocket
+      && !(options.directFetch && !proxyUrl)
       && !options.signal?.aborted
       && isBodyReplaySafe(options.body)
       && isFreshSocketReplayEnabled()
@@ -494,7 +587,16 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       "x-relay-target": `${parsed.protocol}//${parsed.host}`,
       "x-relay-path": `${parsed.pathname}${parsed.search}`,
     };
-    return await rawFetch(vercelRelayUrl, { ...options, headers: relayHeaders });
+    const res = await rawFetch(vercelRelayUrl, { ...options, headers: relayHeaders });
+    notifyProxyRoute(proxyOptions, {
+      mode: "relay",
+      transport: "relay",
+      proxy: safeProxyHost(vercelRelayUrl),
+      target: safeTargetHost(targetUrl),
+      strictProxy: proxyOptions?.strictProxy === true,
+      status: res?.status,
+    });
+    return res;
   }
 
   const connectionProxyUrl = resolveConnectionProxyUrl(targetUrl, proxyOptions);
@@ -513,6 +615,14 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       // Reported only after the adapter that holds the tunnel returned.
       const via = res?.headers?.get?.("x-9r-proxy-via");
       dbg("PROXY", `PROXY ROUTING VERIFIED | ${safeTargetHost(targetUrl)} | transport=adapter | proxy=${via || safeProxyHost(proxyUrl)} | status=${res?.status}`);
+      notifyProxyRoute(proxyOptions, {
+        mode: "adapter",
+        transport: "adapter",
+        proxy: via || safeProxyHost(proxyUrl),
+        target: safeTargetHost(targetUrl),
+        strictProxy: proxyOptions?.strictProxy === true,
+        status: res?.status,
+      });
       return res;
     } catch (err) {
       if (proxyOptions?.strictProxy === true) {
@@ -524,14 +634,27 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
 
   // MITM DNS bypass: for known MITM-intercepted hosts, resolve real IP to avoid DNS spoof
   if (shouldBypassMitmDns(targetUrl)) {
+    let mitmFallbackError = null;
     if (proxyUrl) {
       // Proxy resolves DNS externally (not affected by /etc/hosts) — use proxy directly
       try {
-        return await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket);
+        const res = await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket);
+        const transport = describeProxyTransport(proxyUrl);
+        dbg("PROXY", `PROXY ROUTING VERIFIED | ${safeTargetHost(targetUrl)} | transport=${transport} | proxy=${safeProxyHost(proxyUrl)} | status=${res?.status}`);
+        notifyProxyRoute(proxyOptions, {
+          mode: "proxy",
+          transport,
+          proxy: safeProxyHost(proxyUrl),
+          target: safeTargetHost(targetUrl),
+          strictProxy: proxyOptions?.strictProxy === true,
+          status: res?.status,
+        });
+        return res;
       } catch (proxyError) {
         if (proxyOptions?.strictProxy === true) {
           throw new Error(`[ProxyFetch] Proxy required but failed (strictProxy=true): ${proxyError.message}`);
         }
+        mitmFallbackError = proxyError;
         console.warn(`[ProxyFetch] Proxy failed, falling back to direct bypass: ${proxyError.message}`);
       }
     }
@@ -539,7 +662,21 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     try {
       const parsedUrl = new URL(targetUrl);
       const realIP = await resolveRealIP(parsedUrl.hostname);
-      if (realIP) return await createBypassRequest(parsedUrl, realIP, options);
+      if (realIP) {
+        const res = await createBypassRequest(parsedUrl, realIP, options);
+        if (mitmFallbackError && proxyUrl) {
+          notifyProxyRoute(proxyOptions, {
+            mode: "direct-fallback",
+            transport: "direct",
+            proxy: safeProxyHost(proxyUrl),
+            target: safeTargetHost(targetUrl),
+            strictProxy: false,
+            error: mitmFallbackError?.message || String(mitmFallbackError),
+            status: res?.status,
+          });
+        }
+        return res;
+      }
     } catch (error) {
       console.warn(`[ProxyFetch] MITM bypass failed: ${error.message}`);
     }
@@ -547,14 +684,35 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
 
   if (proxyUrl) {
     try {
-      return await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket);
+      const res = await fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket);
+      const transport = describeProxyTransport(proxyUrl);
+      dbg("PROXY", `PROXY ROUTING VERIFIED | ${safeTargetHost(targetUrl)} | transport=${transport} | proxy=${safeProxyHost(proxyUrl)} | status=${res?.status}`);
+      notifyProxyRoute(proxyOptions, {
+        mode: "proxy",
+        transport,
+        proxy: safeProxyHost(proxyUrl),
+        target: safeTargetHost(targetUrl),
+        strictProxy: proxyOptions?.strictProxy === true,
+        status: res?.status,
+      });
+      return res;
     } catch (proxyError) {
       // If strictProxy is enabled, fail hard instead of falling back to direct
       if (proxyOptions?.strictProxy === true) {
         throw new Error(`[ProxyFetch] Proxy required but failed (strictProxy=true): ${proxyError.message}`);
       }
       console.warn(`[ProxyFetch] Proxy failed, falling back to direct: ${proxyError.message}`);
-      return fetchWithTlsFallback(url, options, null, forceFreshSocket);
+      const res = await fetchWithTlsFallback(url, options, null, forceFreshSocket);
+      notifyProxyRoute(proxyOptions, {
+        mode: "direct-fallback",
+        transport: "direct",
+        proxy: safeProxyHost(proxyUrl),
+        target: safeTargetHost(targetUrl),
+        strictProxy: false,
+        error: proxyError?.message || String(proxyError),
+        status: res?.status,
+      });
+      return res;
     }
   }
 
@@ -578,7 +736,18 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
 
   // got-scraping disabled — use native fetch directly
   // (Re-enable per-host by wrapping with tryGotScrapingFetch when needed)
-  return fetchWithTlsFallback(url, options, null, forceFreshSocket);
+  const res = await fetchWithTlsFallback(url, options, null, forceFreshSocket);
+  if (proxyOptions?.connectionProxyEnabled && proxyOptions?.connectionProxyUrl) {
+    notifyProxyRoute(proxyOptions, {
+      mode: "no-proxy-bypass",
+      transport: "direct",
+      proxy: safeProxyHost(proxyOptions.connectionProxyUrl),
+      target: safeTargetHost(targetUrl),
+      strictProxy: false,
+      status: res?.status,
+    });
+  }
+  return res;
 }
 
 /**
