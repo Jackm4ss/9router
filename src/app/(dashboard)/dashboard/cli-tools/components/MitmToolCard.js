@@ -17,6 +17,7 @@ export default function MitmToolCard({
   onToggle,
   serverRunning,
   dnsActive,
+  dnsExpected = false,
   hasCachedPassword,
   needsSudoPassword,
   isWin,
@@ -115,7 +116,9 @@ export default function MitmToolCard({
       setShowPasswordModal(false);
       setSudoPassword("");
       onDnsChange?.(data);
-    } catch { /* ignore */ } finally {
+    } catch (e) {
+      setWarning(e?.message || "Failed to toggle DNS");
+    } finally {
       setLoading(false);
       setPendingDnsAction(null);
     }
@@ -154,6 +157,8 @@ export default function MitmToolCard({
                   <Badge variant="default" size="sm">Server off</Badge>
                 ) : dnsActive ? (
                   <Badge variant="success" size="sm">Active</Badge>
+                ) : dnsExpected ? (
+                  <Badge variant="error" size="sm">DNS dropped!</Badge>
                 ) : (
                   <Badge variant="warning" size="sm">DNS off</Badge>
                 )}

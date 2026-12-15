@@ -6,6 +6,8 @@ import { ROLE, GEMINI_ROLE, OPENAI_BLOCK } from "../schema/index.js";
 import { budgetToEffort } from "../concerns/thinking.js";
 import { collapseTextParts } from "../concerns/message.js";
 import { AntigravityInlineDataError } from "../errors.js";
+import { getCapabilitiesForModel } from "../../providers/capabilities.js";
+import { DEFAULT_MAX_TOKENS } from "../../config/runtimeConfig.js";
 
 // Convert Antigravity request to OpenAI format
 // Antigravity body: { project, model, userAgent, requestType, requestId, request: { contents, systemInstruction, tools, toolConfig, generationConfig, sessionId } }
@@ -21,8 +23,13 @@ export function antigravityToOpenAIRequest(model, body, stream) {
   if (req.generationConfig) {
     const config = req.generationConfig;
     if (config.maxOutputTokens) {
+      // Clamp to the destination model's real output ceiling (Muse Spark
+      // 131K, Muse Ember 512K) instead of the generic 64K default, which
+      // truncates long reasoning+tool turns prematurely.
+      const modelCaps = model ? getCapabilitiesForModel(null, model) : null;
+      const ceiling = Math.max(DEFAULT_MAX_TOKENS, modelCaps?.maxOutput || DEFAULT_MAX_TOKENS);
       const tempBody = { max_tokens: config.maxOutputTokens, tools: req.tools };
-      result.max_tokens = adjustMaxTokens(tempBody);
+      result.max_tokens = adjustMaxTokens(tempBody, ceiling);
     }
     if (config.temperature !== undefined) {
       result.temperature = config.temperature;
@@ -51,8 +58,12 @@ export function antigravityToOpenAIRequest(model, body, stream) {
 
   // Convert contents to messages
   if (req.contents && Array.isArray(req.contents)) {
+    // Pair functionCalls ↔ functionResponses per tool name FIFO so repeated
+    // calls to the same tool keep distinct call ids (strict Responses
+    // upstreams key function_call_output by call_id).
+    const idState = { pendingByName: new Map(), seq: 0 };
     for (const content of req.contents) {
-      const converted = convertContent(content);
+      const converted = convertContent(content, idState);
       if (converted) {
         if (Array.isArray(converted)) {
           result.messages.push(...converted);
@@ -141,7 +152,7 @@ function normalizeSchemaTypes(schema) {
 
 // Convert Antigravity content to OpenAI message
 // Handles: text, thought, thoughtSignature, functionCall, functionResponse, inlineData
-function convertContent(content) {
+function convertContent(content, idState) {
   const role = content.role === GEMINI_ROLE.MODEL ? ROLE.ASSISTANT : content.role === GEMINI_ROLE.USER ? ROLE.USER : content.role;
 
   if (!content.parts || !Array.isArray(content.parts)) {
@@ -198,12 +209,33 @@ function convertContent(content) {
 
     // Function call
     if (part.functionCall) {
+      const name = part.functionCall.name;
+      let callId = part.functionCall.id;
+      if (callId) {
+        if (idState) {
+          let queue = idState.pendingByName.get(name);
+          if (!queue) {
+            queue = [];
+            idState.pendingByName.set(name, queue);
+          }
+          queue.push(callId);
+        }
+      } else if (idState) {
+        callId = `call_${name}_${++idState.seq}`;
+        let queue = idState.pendingByName.get(name);
+        if (!queue) {
+          queue = [];
+          idState.pendingByName.set(name, queue);
+        }
+        queue.push(callId);
+      } else {
+        callId = `call_${name}`;
+      }
       toolCalls.push({
-        // Deterministic id from name so the matching functionResponse pairs correctly.
-        id: part.functionCall.id || `call_${part.functionCall.name}`,
+        id: callId,
         type: OPENAI_BLOCK.FUNCTION,
         function: {
-          name: part.functionCall.name,
+          name,
           arguments: JSON.stringify(part.functionCall.args || {})
         }
       });
@@ -211,9 +243,22 @@ function convertContent(content) {
 
     // Function response → collect all, each becomes a separate tool message
     if (part.functionResponse) {
+      const name = part.functionResponse.name;
+      let callId = part.functionResponse.id;
+      const queue = idState?.pendingByName.get(name);
+      if (callId) {
+        if (queue) {
+          const at = queue.indexOf(callId);
+          if (at >= 0) queue.splice(at, 1);
+        }
+      } else if (queue?.length > 0) {
+        callId = queue.shift();
+      } else {
+        callId = `call_${name}`;
+      }
       toolResults.push({
         role: ROLE.TOOL,
-        tool_call_id: part.functionResponse.id || `call_${part.functionResponse.name}`,
+        tool_call_id: callId,
         content: JSON.stringify(part.functionResponse.response?.result || part.functionResponse.response || {})
       });
     }

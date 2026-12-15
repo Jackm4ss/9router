@@ -8,7 +8,7 @@ import { buildChunk } from "../concerns/chunk.js";
 import { buildUsage } from "../concerns/usage.js";
 import { fallbackToolCallId } from "../concerns/toolCall.js";
 import { reasoningDelta, extractReasoningText } from "../concerns/reasoning.js";
-import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, OPENAI_FINISH, MODEL_FALLBACK } from "../schema/index.js";
+import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, OPENAI_FINISH, RESPONSES_STATUS, RESPONSES_INCOMPLETE_REASON, MODEL_FALLBACK } from "../schema/index.js";
 
 /**
  * Translate OpenAI chunk to Responses API events
@@ -634,8 +634,9 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
   }
 
   // Response completed
-  if (eventType === "response.completed" || eventType === "response.done") {
-    // Extract usage from response.completed event
+  if (eventType === "response.completed" || eventType === "response.done" || eventType === "response.incomplete") {
+    // Extract usage from the terminal event (present on completed and
+    // incomplete alike; reasoning tokens ride output_tokens_details).
     const responseUsage = data.response?.usage;
     if (responseUsage && typeof responseUsage === "object") {
       const inputTokens = responseUsage.input_tokens || responseUsage.prompt_tokens || 0;
@@ -643,12 +644,31 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
       // OpenAI Responses API: input_tokens already includes cached_tokens
       // Cache info is in input_tokens_details.cached_tokens
       const cacheReadTokens = responseUsage.input_tokens_details?.cached_tokens || responseUsage.cache_read_input_tokens || 0;
+      const reasoningTokens = responseUsage.output_tokens_details?.reasoning_tokens || 0;
       
-      state.usage = buildUsage({ promptTokens: inputTokens, completionTokens: outputTokens, totalTokens: inputTokens + outputTokens, cachedTokens: cacheReadTokens });
+      state.usage = buildUsage({
+        promptTokens: inputTokens,
+        completionTokens: outputTokens,
+        totalTokens: inputTokens + outputTokens,
+        cachedTokens: cacheReadTokens,
+        ...(reasoningTokens ? { reasoningTokens } : {}),
+      });
     }
     
     if (!state.finishReasonSent) {
-      const finishReason = computeFinishReason(state);
+      const isIncomplete = eventType === "response.incomplete"
+        || (eventType === "response.done" && data.response?.status === RESPONSES_STATUS.INCOMPLETE);
+      let finishReason;
+      if (isIncomplete) {
+        const incompleteReason = data.response?.incomplete_details?.reason;
+        finishReason = incompleteReason === RESPONSES_INCOMPLETE_REASON.MAX_OUTPUT_TOKENS
+          ? OPENAI_FINISH.LENGTH
+          : incompleteReason === RESPONSES_INCOMPLETE_REASON.CONTENT_FILTER
+            ? OPENAI_FINISH.CONTENT_FILTER
+            : computeFinishReason(state);
+      } else {
+        finishReason = computeFinishReason(state);
+      }
 
       state.finishReasonSent = true;
       state.finishReason = finishReason; // Mark for usage injection in stream.js

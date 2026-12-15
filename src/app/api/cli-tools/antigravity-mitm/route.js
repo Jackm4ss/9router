@@ -13,6 +13,7 @@ import {
   initDbHooks,
 } from "@/mitm/manager";
 import { getSettings, updateSettings } from "@/lib/localDb";
+import { configureMitmMonitoring } from "@/shared/services/initializeApp";
 
 initDbHooks(getSettings, updateSettings);
 
@@ -64,6 +65,12 @@ function checkPrivilege(pwd) {
   return !!pwd;
 }
 
+async function refreshMitmWatchdog() {
+  try {
+    configureMitmMonitoring(await getSettings());
+  } catch { /* watchdog refresh is best-effort */ }
+}
+
 // GET - Full MITM status (server + per-tool DNS)
 export async function GET() {
   try {
@@ -76,6 +83,7 @@ export async function GET() {
       certExists: status.certExists || false,
       certTrusted: status.certTrusted || false,
       dnsStatus: status.dnsStatus || {},
+      dnsToolEnabled: settings.dnsToolEnabled || {},
       hasCachedPassword,
       isWin,
       needsSudoPassword: !isWin && !hasCachedPassword && isSudoPasswordRequired(),
@@ -124,6 +132,7 @@ export async function POST(request) {
 
     const result = await startServer(apiKey, pwd, !!forceKillPort443);
     if (!isWin) setCachedPassword(pwd);
+    await refreshMitmWatchdog();
 
     return NextResponse.json({ success: true, running: result.running, pid: result.pid });
   } catch (error) {
@@ -151,6 +160,7 @@ export async function DELETE(request) {
 
     await stopServer(pwd);
     if (!isWin && sudoPassword) setCachedPassword(sudoPassword);
+    await refreshMitmWatchdog();
 
     return NextResponse.json({ success: true, running: false });
   } catch (error) {
@@ -192,9 +202,15 @@ export async function PATCH(request) {
     }
 
     if (!isWin && sudoPassword) setCachedPassword(sudoPassword);
+    await refreshMitmWatchdog();
 
     const status = await getMitmStatus();
-    return NextResponse.json({ success: true, dnsStatus: status.dnsStatus });
+    const latestSettings = await getSettings();
+    return NextResponse.json({
+      success: true,
+      dnsStatus: status.dnsStatus,
+      dnsToolEnabled: latestSettings.dnsToolEnabled || {},
+    });
   } catch (error) {
     console.log("Error toggling DNS:", error.message);
     return NextResponse.json({ error: error.message || "Failed to toggle DNS" }, { status: 500 });

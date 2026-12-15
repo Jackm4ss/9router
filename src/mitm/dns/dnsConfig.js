@@ -111,14 +111,35 @@ async function flushDNS(sudoPassword) {
 }
 
 /**
+ * True only for an active (non-comment) 127.0.0.1/::1 hosts entry for `host`.
+ * A commented-out line must read as inactive so a dangling `# 127.0.0.1 ...`
+ * never hides a dropped MITM redirect.
+ */
+function hasActiveHostEntry(hostsContent, host) {
+  if (typeof hostsContent !== "string" || !host) return false;
+  const target = String(host).toLowerCase();
+  for (const rawLine of hostsContent.split(/\r?\n/)) {
+    const trimmed = rawLine.trimStart();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const commentAt = trimmed.indexOf("#");
+    const body = commentAt >= 0 ? trimmed.slice(0, commentAt) : trimmed;
+    const parts = body.trim().split(/\s+/).filter(Boolean);
+    if (parts.length < 2) continue;
+    if (parts[0] !== "127.0.0.1" && parts[0] !== "::1") continue;
+    if (parts.slice(1).some((h) => h.toLowerCase() === target)) return true;
+  }
+  return false;
+}
+
+/**
  * Check if DNS entry exists for a specific host
  */
 function checkDNSEntry(host = null) {
   try {
     const hostsContent = fs.readFileSync(HOSTS_FILE, "utf8");
-    if (host) return hostsContent.includes(host);
+    if (host) return hasActiveHostEntry(hostsContent, host);
     // Legacy: check all antigravity hosts (backward compat)
-    return TOOL_HOSTS.antigravity.every(h => hostsContent.includes(h));
+    return TOOL_HOSTS.antigravity.every((h) => hasActiveHostEntry(hostsContent, h));
   } catch {
     return false;
   }
@@ -132,7 +153,7 @@ function checkAllDNSStatus() {
     const hostsContent = fs.readFileSync(HOSTS_FILE, "utf8");
     const result = {};
     for (const [tool, hosts] of Object.entries(TOOL_HOSTS)) {
-      result[tool] = hosts.every(h => hostsContent.includes(h));
+      result[tool] = hosts.every((h) => hasActiveHostEntry(hostsContent, h));
     }
     return result;
   } catch {
@@ -159,9 +180,18 @@ async function addDNSEntry(tool, sudoPassword) {
       const current = fs.readFileSync(HOSTS_FILE, "utf8");
       const trimmed = current.replace(/[\r\n\s]+$/g, "");
       const toAppend = entriesToAdd.map(h => `127.0.0.1 ${h}`).join("\r\n");
-      const next = `${trimmed}\r\n${toAppend}\r\n`;
+      const sep = trimmed
+        ? /#\s*TailscaleHostsSectionEnd\s*$/i.test(trimmed)
+          ? "\r\n\r\n"
+          : "\r\n"
+        : "";
+      const next = `${trimmed}${sep}${toAppend}\r\n`;
       atomicWriteHostsWin(HOSTS_FILE, current, next);
-      await runElevatedPowerShell("ipconfig /flushdns | Out-Null");
+      if (isAdmin()) {
+        try { execSync("ipconfig /flushdns", { windowsHide: true, stdio: "ignore" }); } catch { /* ignore */ }
+      } else {
+        await runElevatedPowerShell("ipconfig /flushdns | Out-Null");
+      }
     } else {
       const current = fs.readFileSync(HOSTS_FILE, "utf8");
       const trimmed = current.replace(/[\r\n\s]+$/g, "");
@@ -263,4 +293,5 @@ module.exports = {
   isSudoPasswordRequired,
   checkDNSEntry,
   checkAllDNSStatus,
+  hasActiveHostEntry,
 };

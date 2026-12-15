@@ -13,7 +13,8 @@ import {
   RESTART_COOLDOWN_MS, NETWORK_SETTLE_MS,
   WATCHDOG_INTERVAL_MS, NETWORK_CHECK_INTERVAL_MS, VIRTUAL_IFACE_REGEX,
 } from "@/lib/tunnel";
-import { getMitmStatus, startMitm, loadEncryptedPassword, initDbHooks, restoreToolDNS, removeAllDNSEntriesSync } from "@/mitm/manager";
+import { getMitmStatus, startMitm, loadEncryptedPassword, initDbHooks, restoreToolDNS, removeAllDNSEntriesSync, hasDnsPrivilege, hasExternalRunningMitmSync } from "@/mitm/manager";
+import { TOOL_HOSTS } from "@/shared/constants/mitmToolHosts";
 import { syncToJson as syncMitmAliasCache } from "@/lib/mitmAliasCache";
 import { killAllBridges } from "@/lib/mcp/stdioSseBridge";
 
@@ -45,6 +46,9 @@ const g = global.__appSingleton ??= {
   lastWatchdogTick: Date.now(),
   lastOnline: null,
   mitmStartInProgress: false,
+  mitmDnsWatchdogInterval: null,
+  mitmDnsCheckInProgress: false,
+  mitmDnsUnprivilegedWarned: false,
   tunnelAutoResumed: false,
   tailscaleAutoResumed: false,
 };
@@ -55,14 +59,16 @@ export async function initializeApp() {
     // unexpected cloudflared exits are handled even during the deferred window.
     if (!g.signalHandlersRegistered) {
       const cleanup = () => {
-        try { removeAllDNSEntriesSync(); } catch { /* best effort */ }
+        // Never wipe shared hosts entries while a MITM server owned by
+        // another 9Router process is still running.
+        try { if (!hasExternalRunningMitmSync()) removeAllDNSEntriesSync(); } catch { /* best effort */ }
         try { killAllBridges(); } catch { /* best effort */ }
         killCloudflared();
         process.exit();
       };
       process.on("SIGINT", cleanup);
       process.on("SIGTERM", cleanup);
-      process.on("exit", () => { try { removeAllDNSEntriesSync(); } catch { /* ignore */ } });
+      process.on("exit", () => { try { if (!hasExternalRunningMitmSync()) removeAllDNSEntriesSync(); } catch { /* ignore */ } });
       g.signalHandlersRegistered = true;
     }
 
@@ -105,6 +111,7 @@ async function runHeavyStartup() {
     autoStartMitm(settings);
   }
 
+  configureMitmMonitoring(settings);
   configureTunnelMonitoring(settings);
 
   if (hasQuotaAutoPingEnabled(settings)) {
@@ -135,7 +142,25 @@ async function autoStartMitm(settings) {
   try {
     if (!settings.mitmEnabled) return;
     const mitmStatus = await getMitmStatus();
-    if (mitmStatus.running) return;
+    if (mitmStatus.running) {
+      // Server already up (e.g. owned by another instance): hosts entries may
+      // still have been wiped by a sibling process exit — restore any that
+      // the saved state expects, when this process may mutate hosts.
+      const missing = Object.entries(settings.dnsToolEnabled || {}).some(
+        ([t, on]) => on && TOOL_HOSTS[t] && !mitmStatus.dnsStatus?.[t]
+      );
+      if (missing) {
+        try {
+          if (await hasDnsPrivilege()) {
+            await restoreToolDNS(await loadEncryptedPassword());
+            console.log("[InitApp] MITM already running; restored missing DNS from saved state");
+          }
+        } catch (e) {
+          console.log("[InitApp] DNS restore (already running) failed:", e.message);
+        }
+      }
+      return;
+    }
 
     const password = await loadEncryptedPassword();
     if (!password && process.platform !== "win32") {
@@ -335,6 +360,82 @@ export function configureTunnelMonitoring(settings) {
   }
   stopWatchdog();
   stopNetworkMonitor();
+}
+
+// ─── MITM DNS watchdog ───────────────────────────────────────────────────────
+// Hosts entries can vanish while the MITM server keeps running (sibling
+// 9Router process exit, Tailscale rewriting the hosts file, manual edits).
+// Re-apply saved per-tool DNS when safe; never write 127.0.0.1 while the
+// server is down, and never trigger UAC/sudo prompts from the background.
+const MITM_DNS_WATCHDOG_MS = 15 * 1000;
+
+export async function checkAndRestoreMitmDns() {
+  if (g.mitmDnsCheckInProgress) return { checked: false, restored: [] };
+  g.mitmDnsCheckInProgress = true;
+  try {
+    const settings = await getSettings();
+    if (!settings?.mitmEnabled) return { checked: true, restored: [] };
+
+    const expectedTools = Object.entries(settings.dnsToolEnabled || {})
+      .filter(([tool, on]) => on && TOOL_HOSTS[tool])
+      .map(([tool]) => tool);
+    if (expectedTools.length === 0) return { checked: true, restored: [] };
+
+    const status = await getMitmStatus();
+    if (!status.running) return { checked: true, restored: [] };
+
+    const missing = expectedTools.filter((tool) => !status.dnsStatus?.[tool]);
+    if (missing.length === 0) {
+      g.mitmDnsUnprivilegedWarned = false;
+      return { checked: true, restored: [] };
+    }
+
+    if (!(await hasDnsPrivilege())) {
+      if (!g.mitmDnsUnprivilegedWarned) {
+        console.warn(
+          `[MitmWatchdog] DNS missing for ${missing.join(", ")} while MITM is running, but this process lacks privileges to restore hosts`
+        );
+        g.mitmDnsUnprivilegedWarned = true;
+      }
+      return { checked: true, missing, restored: [] };
+    }
+
+    await restoreToolDNS();
+    const after = await getMitmStatus();
+    const stillMissing = missing.filter((tool) => !after.dnsStatus?.[tool]);
+    const restored = missing.filter((tool) => after.dnsStatus?.[tool]);
+    if (restored.length > 0) {
+      console.warn(`[MitmWatchdog] Restored dropped MITM DNS entries for: ${restored.join(", ")}`);
+    }
+    if (stillMissing.length > 0) {
+      console.warn(`[MitmWatchdog] DNS still missing for: ${stillMissing.join(", ")}`);
+    }
+    return { checked: true, missing, restored };
+  } finally {
+    g.mitmDnsCheckInProgress = false;
+  }
+}
+
+function startMitmDnsWatchdog() {
+  if (g.mitmDnsWatchdogInterval) return;
+  g.mitmDnsWatchdogInterval = setInterval(() => {
+    checkAndRestoreMitmDns().catch((e) => console.log("[MitmWatchdog] error:", e.message));
+  }, MITM_DNS_WATCHDOG_MS);
+  if (g.mitmDnsWatchdogInterval.unref) g.mitmDnsWatchdogInterval.unref();
+}
+
+function stopMitmDnsWatchdog() {
+  if (!g.mitmDnsWatchdogInterval) return;
+  clearInterval(g.mitmDnsWatchdogInterval);
+  g.mitmDnsWatchdogInterval = null;
+}
+
+export function configureMitmMonitoring(settings) {
+  if (settings?.mitmEnabled) {
+    startMitmDnsWatchdog();
+    return;
+  }
+  stopMitmDnsWatchdog();
 }
 
 export default initializeApp;

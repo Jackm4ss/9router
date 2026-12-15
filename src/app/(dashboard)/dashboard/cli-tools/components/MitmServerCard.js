@@ -49,6 +49,18 @@ export default function MitmServerCard({ apiKeys, cloudEnabled, onStatusChange }
     });
   }, [fetchStatus]);
 
+  // Poll so a silently dropped hosts entry surfaces within seconds instead
+  // of burning the IDE's native quota unnoticed.
+  useEffect(() => {
+    const timer = setInterval(() => { fetchStatus(); }, 10000);
+    const onVisibility = () => { if (!document.hidden) fetchStatus(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [fetchStatus]);
+
   const handleAction = (action) => {
     setActionError(null);
     // Wait for status to load before deciding whether to show sudo modal
@@ -130,6 +142,11 @@ export default function MitmServerCard({ apiKeys, cloudEnabled, onStatusChange }
   };
 
   const isRunning = status?.running;
+  const droppedDnsTools = isRunning
+    ? Object.entries(status?.dnsToolEnabled || {})
+        .filter(([tool, expected]) => expected && !status?.dnsStatus?.[tool])
+        .map(([tool]) => tool)
+    : [];
 
   return (
     <>
@@ -251,6 +268,16 @@ export default function MitmServerCard({ apiKeys, cloudEnabled, onStatusChange }
             <div className="flex items-start gap-2 px-2 py-1.5 rounded text-xs bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20">
               <span className="material-symbols-outlined text-[14px] mt-0.5 shrink-0">error</span>
               <span>{actionError}</span>
+            </div>
+          )}
+
+          {/* DNS dropped warning */}
+          {droppedDnsTools.length > 0 && (
+            <div className="flex items-start gap-2 px-2 py-2 rounded text-xs bg-red-500/10 text-red-700 dark:text-red-300 border border-red-500/30" role="alert">
+              <span className="material-symbols-outlined text-[14px] mt-0.5 shrink-0">warning</span>
+              <span>
+                <strong>DNS dropped for {droppedDnsTools.join(", ")}!</strong> The hosts entry is gone while the MITM server is still running, so IDE traffic may bypass 9Router and use native quota. Click Start DNS below{serverIsWindows && !isAdmin ? " (restart 9Router as Administrator first)" : ""} to restore interception.
+              </span>
             </div>
           )}
 

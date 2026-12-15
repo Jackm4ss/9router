@@ -35,6 +35,7 @@ import ZedExecutor from "./zed.js";
 import WindsurfExecutor from "./windsurf.js";
 import { DefaultExecutor } from "./default.js";
 import { ClaudeExecutor } from "./claude.js";
+import { MuseExecutor } from "./muse.js";
 import { MinimaxCodeExecutor } from "./minimax-code.js";
 import { DevinCliExecutor } from "./devin-cli.js";
 import { MistralExecutor } from "./mistral.js";
@@ -84,6 +85,7 @@ const executors = {
   windsurf: new WindsurfExecutor(),
   "minimax-code": new MinimaxCodeExecutor("minimax-code"),
   "minimax-code-global": new MinimaxCodeExecutor("minimax-code-global"),
+  muse: new MuseExecutor(),
   "devin-cli": new DevinCliExecutor(),
   mistral: new MistralExecutor(),
   bedrock: new BedrockExecutor(),
@@ -144,3 +146,4 @@ export { default as ZedExecutor } from "./zed.js";
 export { default as WindsurfExecutor } from "./windsurf.js";
 export { DevinCliExecutor } from "./devin-cli.js";
 export { MistralExecutor } from "./mistral.js";
+export { MuseExecutor } from "./muse.js";

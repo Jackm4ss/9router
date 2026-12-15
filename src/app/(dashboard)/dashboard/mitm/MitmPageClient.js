@@ -12,7 +12,7 @@ export default function MitmPageClient() {
   const [modelAliases, setModelAliases] = useState({});
   const [cloudEnabled, setCloudEnabled] = useState(false);
   const [expandedTool, setExpandedTool] = useState(null);
-  const [mitmStatus, setMitmStatus] = useState({ running: false, certExists: false, dnsStatus: {}, hasCachedPassword: false });
+  const [mitmStatus, setMitmStatus] = useState({ running: false, certExists: false, dnsStatus: {}, dnsToolEnabled: {}, hasCachedPassword: false });
 
   useEffect(() => {
     fetchConnections();
@@ -100,6 +100,7 @@ export default function MitmPageClient() {
             onToggle={() => setExpandedTool(expandedTool === toolId ? null : toolId)}
             serverRunning={mitmStatus.running}
             dnsActive={mitmStatus.dnsStatus?.[toolId] || false}
+            dnsExpected={mitmStatus.dnsToolEnabled?.[toolId] === true}
             hasCachedPassword={mitmStatus.hasCachedPassword || false}
             needsSudoPassword={mitmStatus.needsSudoPassword !== false}
             isWin={mitmStatus.isWin === true}
@@ -108,7 +109,7 @@ export default function MitmPageClient() {
             hasActiveProviders={hasActiveProviders()}
             modelAliases={modelAliases}
             cloudEnabled={cloudEnabled}
-            onDnsChange={(data) => setMitmStatus(prev => ({ ...prev, dnsStatus: data.dnsStatus ?? prev.dnsStatus }))}
+            onDnsChange={(data) => setMitmStatus(prev => ({ ...prev, dnsStatus: data.dnsStatus ?? prev.dnsStatus, dnsToolEnabled: data.dnsToolEnabled ?? prev.dnsToolEnabled }))}
           />
         ))}
       </div>

@@ -135,6 +135,22 @@ function isProcessAlive(pid) {
   }
 }
 
+/**
+ * True when a MITM server owned by ANOTHER 9Router process is still alive
+ * (PID file). This process must then never wipe the shared hosts file on
+ * exit — another instance's traffic still depends on those entries.
+ */
+function hasExternalRunningMitmSync() {
+  if (serverProcess && !serverProcess.killed) return false;
+  try {
+    if (!fs.existsSync(PID_FILE)) return false;
+    const savedPid = parseInt(fs.readFileSync(PID_FILE, "utf-8").trim(), 10);
+    return Boolean(savedPid && isProcessAlive(savedPid));
+  } catch {
+    return false;
+  }
+}
+
 function killProcess(pid, force = false, sudoPassword = null) {
   if (IS_WIN) {
     const flag = force ? "/F " : "";
@@ -269,6 +285,22 @@ async function hasDnsPrivilege() {
   if (!isSudoPasswordRequired()) return true;
   const pwd = getCachedPassword() || await loadEncryptedPassword();
   return !!pwd;
+}
+
+/**
+ * Re-apply saved per-tool DNS when this process may mutate the hosts file.
+ * DNS failures must never break MITM server startup, so errors are logged
+ * and swallowed (returns whether a restore was attempted).
+ */
+async function restoreToolDnsIfPrivileged(sudoPassword) {
+  try {
+    if (!(await hasDnsPrivilege())) return false;
+    await restoreToolDNS(sudoPassword);
+    return true;
+  } catch (e) {
+    err(`DNS restore failed — ${e.message}`);
+    return false;
+  }
 }
 
 function checkPort443Free() {
@@ -478,6 +510,7 @@ async function startServer(apiKey, sudoPassword, forceKillPort443 = false) {
           log(`♻️ Reusing existing process (PID: ${savedPid})`);
           await saveMitmSettings(true, sudoPassword);
           if (sudoPassword) setCachedPassword(sudoPassword);
+          await restoreToolDnsIfPrivileged(sudoPassword);
           return { running: true, pid: savedPid };
         } else {
           fs.unlinkSync(PID_FILE);
@@ -720,6 +753,10 @@ async function startServer(apiKey, sudoPassword, forceKillPort443 = false) {
 
   log(`✅ Server healthy (PID: ${serverPid || health.pid})`);
 
+  // Restore saved per-tool DNS before logging status so a restart (or
+  // auto-restart after a crash wiped hosts) immediately re-intercepts.
+  await restoreToolDnsIfPrivileged(sudoPassword);
+
   // Log DNS status per tool
   const dnsStatus = checkAllDNSStatus();
   for (const [tool, active] of Object.entries(dnsStatus)) {
@@ -879,5 +916,6 @@ module.exports = {
   initDbHooks,
   restoreToolDNS,
   hasDnsPrivilege,
+  hasExternalRunningMitmSync,
   removeAllDNSEntriesSync,
 };
