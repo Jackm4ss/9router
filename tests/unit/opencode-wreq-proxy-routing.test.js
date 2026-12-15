@@ -119,6 +119,52 @@ describe("opencodeTlsClient proxy-aware sessions", () => {
     await opencodeTlsFetch("https://opencode.ai/a", {}, { proxyUrl: "http://127.0.0.1:7890" });
     expect(createSessionMock).toHaveBeenCalledTimes(2);
   });
+
+  it("evicts and closes only the targeted proxy session on resetOpencodeTlsSession(proxyUrl)", async () => {
+    const closeA = vi.fn();
+    const closeB = vi.fn();
+    const fetchA1 = vi.fn().mockResolvedValue(new Response("a1", { status: 200 }));
+    const fetchB = vi.fn().mockResolvedValue(new Response("b", { status: 200 }));
+    const fetchA2 = vi.fn().mockResolvedValue(new Response("a2", { status: 200 }));
+    createSessionMock
+      .mockResolvedValueOnce({ fetch: fetchA1, close: closeA })
+      .mockResolvedValueOnce({ fetch: fetchB, close: closeB })
+      .mockResolvedValueOnce({ fetch: fetchA2, close: vi.fn() });
+
+    const { opencodeTlsFetch, resetOpencodeTlsSession } = await import("../../open-sse/services/opencodeTlsClient.js");
+    await opencodeTlsFetch("https://opencode.ai/1", {}, { proxyUrl: "socks5://res-any:secret@gate.example.com:1080" });
+    await opencodeTlsFetch("https://opencode.ai/2", {}, { proxyUrl: "http://127.0.0.1:7890" });
+
+    expect(resetOpencodeTlsSession("socks5://res-any:secret@gate.example.com:1080")).toBe(true);
+    await Promise.resolve();
+    expect(closeA).toHaveBeenCalledTimes(1);
+    expect(closeB).not.toHaveBeenCalled();
+
+    // Next call to the evicted proxy opens a fresh wreq-js session (new tunnel / exit IP),
+    // while the untouched proxy keeps reusing its cached session.
+    await opencodeTlsFetch("https://opencode.ai/3", {}, { proxyUrl: "socks5://res-any:secret@gate.example.com:1080" });
+    await opencodeTlsFetch("https://opencode.ai/4", {}, { proxyUrl: "http://127.0.0.1:7890" });
+    expect(createSessionMock).toHaveBeenCalledTimes(3);
+    expect(fetchA2).toHaveBeenCalledTimes(1);
+    expect(fetchB).toHaveBeenCalledTimes(2);
+  });
+
+  it("isolates sessions when credentials differ on the same proxy host:port", async () => {
+    const fetchUs = vi.fn().mockResolvedValue(new Response("us", { status: 200 }));
+    const fetchEu = vi.fn().mockResolvedValue(new Response("eu", { status: 200 }));
+    createSessionMock
+      .mockResolvedValueOnce(makeSession(fetchUs))
+      .mockResolvedValueOnce(makeSession(fetchEu));
+
+    const { opencodeTlsFetch, __test__ } = await import("../../open-sse/services/opencodeTlsClient.js");
+    const r1 = await opencodeTlsFetch("https://opencode.ai/1", {}, { proxyUrl: "socks5://res-us:pass1@gate.example.com:1080" });
+    const r2 = await opencodeTlsFetch("https://opencode.ai/2", {}, { proxyUrl: "socks5://res-eu:pass2@gate.example.com:1080" });
+
+    expect(createSessionMock).toHaveBeenCalledTimes(2);
+    expect(__test__.sessionsByProxy.size).toBe(2);
+    expect(r1.headers.get("x-9r-proxy-via")).toBe("socks5://gate.example.com:1080");
+    expect(r2.headers.get("x-9r-proxy-via")).toBe("socks5://gate.example.com:1080");
+  });
 });
 
 describe("proxyAwareFetch delegates the proxy to the transport adapter", () => {

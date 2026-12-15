@@ -7,7 +7,7 @@ import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { isMuseSparkModel } from "../providers/models/helpers.js";
 import { applyFingerprintTools } from "../utils/opencodeFingerprint.js";
-import { opencodeTlsFetch } from "../services/opencodeTlsClient.js";
+import { opencodeTlsFetch, resetOpencodeTlsSession } from "../services/opencodeTlsClient.js";
 import { ANTHROPIC_API_VERSION } from "../providers/shared.js";
 import {
   normalizeResponsesInput,
@@ -34,6 +34,13 @@ const OPENCODE_OVERLOAD_ATTEMPTS = 8;
 const OPENCODE_OVERLOAD_BASE_MS = 800;
 const OPENCODE_OVERLOAD_MAX_MS = 4000;
 const OPENCODE_OVERLOAD_RE = /overloaded/i;
+
+// When a proxy (e.g. rotating residential gateway) is active and upstream
+// returns 429 FreeUsageLimitError or 403 FreeTierError, the pinned wreq-js
+// keep-alive tunnel may be sitting on an exhausted/shared exit IP. Drop the
+// cached TLS session + minted x-opencode-session and retry on a fresh tunnel.
+const OPENCODE_PROXY_SESSION_RETRIES = 3;
+const OPENCODE_PROXY_ROTATE_BASE_MS = 250;
 
 /**
  * Classify a gated free-lane rejection:
@@ -465,12 +472,20 @@ export class OpenCodeExecutor extends BaseExecutor {
   // URL through when one is). Fail-open: without wreq-js the request still goes
   // out on native fetch instead of erroring here.
   async execute(args) {
-    const credentials = this.prepareRequestCredentials(args);
-    const directFetch = (url, options, proxyUrl) => opencodeTlsFetch(url, {
-      method: options.method,
-      headers: options.headers,
-      body: options.body,
-    }, { signal: options.signal, proxyUrl });
+    let credentials = this.prepareRequestCredentials(args);
+    let lastProxyUrl = "";
+    const directFetch = (url, options, proxyUrl) => {
+      lastProxyUrl = proxyUrl || "";
+      return opencodeTlsFetch(url, {
+        method: options.method,
+        headers: options.headers,
+        body: options.body,
+      }, {
+        signal: options.signal,
+        proxyUrl,
+        forceFreshSession: Boolean(options.forceFreshSocket),
+      });
+    };
     // wreq-js tunnels the proxy itself; adapters that cannot must stay on undici.
     directFetch.proxyCapable = true;
     const run = () => super.execute({ ...args, credentials, directFetch });
@@ -479,27 +494,60 @@ export class OpenCodeExecutor extends BaseExecutor {
     // Please try again later." even after the request passes the TLS gate, and
     // the OpenCode CLI retries it. Match that behaviour here: inspect a clone of
     // the body (a stream, so never read the original), retry transient overloads
-    // with backoff, and hand back every other response untouched.
-    for (let attempt = 1; ; attempt++) {
+    // with backoff, rotate pinned proxy tunnels on 429/403 FreeUsageLimitError
+    // when a proxy is active, and hand back every other response untouched.
+    let overloadAttempts = 0;
+    let proxyRotations = 0;
+    for (;;) {
       const result = await run();
       const rejection = await classifyRejection(result?.response);
       if (rejection === "session") {
         // A client-supplied native session is not ours to replace; this only
         // drops ids we minted, so the next request starts on a fresh one.
-        if (forgetOpencodeSession(credentials[SESSION_FIELD])) {
+        const droppedSession = forgetOpencodeSession(credentials[SESSION_FIELD]);
+        const activeProxyUrl = lastProxyUrl
+          || (args.proxyOptions?.connectionProxyEnabled && args.proxyOptions?.connectionProxyUrl
+            ? args.proxyOptions.connectionProxyUrl
+            : "");
+        const isProxied = Boolean(activeProxyUrl || result?.response?.headers?.get?.("x-9r-proxy-via"));
+
+        if (isProxied) {
+          // Drop the cached wreq-js session so the next attempt opens a fresh
+          // TCP/SOCKS5 tunnel (fresh exit IP on rotating residential proxies).
+          if (typeof resetOpencodeTlsSession === "function") {
+            resetOpencodeTlsSession(activeProxyUrl || undefined);
+          }
+          if (proxyRotations < OPENCODE_PROXY_SESSION_RETRIES && !args.signal?.aborted) {
+            proxyRotations++;
+            result.response.body?.cancel?.().catch?.(() => {});
+            credentials = this.prepareRequestCredentials(args);
+            args.log?.info?.(
+              "PROXY",
+              `OpenCode ${result.response.status}: rotating proxy tunnel & session (${proxyRotations}/${OPENCODE_PROXY_SESSION_RETRIES})`
+            );
+            await sleep(OPENCODE_PROXY_ROTATE_BASE_MS + Math.random() * 150, args.signal);
+            if (args.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+            continue;
+          }
+        }
+
+        if (droppedSession) {
           args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);
         }
         return result;
       }
+      if (rejection === "overload") {
+        overloadAttempts++;
+      }
       // A disconnected client should not keep the retry loop (and the free lane)
       // busy for another ~20 s.
-      if (rejection !== "overload" || attempt >= OPENCODE_OVERLOAD_ATTEMPTS || args.signal?.aborted) {
+      if (rejection !== "overload" || overloadAttempts >= OPENCODE_OVERLOAD_ATTEMPTS || args.signal?.aborted) {
         return result;
       }
       // Release the discarded 429 instead of leaving its stream half-read.
       result.response.body?.cancel?.().catch?.(() => {});
-      args.log?.debug?.("RETRY", `OpenCode free lane overloaded, retry ${attempt}/${OPENCODE_OVERLOAD_ATTEMPTS - 1}`);
-      const backoff = Math.min(OPENCODE_OVERLOAD_BASE_MS * attempt, OPENCODE_OVERLOAD_MAX_MS);
+      args.log?.debug?.("RETRY", `OpenCode free lane overloaded, retry ${overloadAttempts}/${OPENCODE_OVERLOAD_ATTEMPTS - 1}`);
+      const backoff = Math.min(OPENCODE_OVERLOAD_BASE_MS * overloadAttempts, OPENCODE_OVERLOAD_MAX_MS);
       await sleep(backoff + Math.random() * 250, args.signal);
       // Aborted mid-backoff: surface it the way a disconnect during the fetch does.
       if (args.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");

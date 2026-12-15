@@ -117,7 +117,9 @@ export default function NoAuthProxyCard({ providerId }) {
         </select>
         <p className="text-xs text-text-muted">
           {!canRotate
-            ? `Need at least 2 active proxy pools for rotation.`
+            ? proxyPoolId !== NONE_PROXY_POOL_VALUE
+              ? `Using the selected pool above. Rotating residential gateways already rotate exit IPs on a single pool — add 2+ active pools only if you want to rotate across multiple pools.`
+              : `Multi-pool rotation requires 2+ active pools. For a rotating residential proxy, just select your single pool above.`
             : isRotation
               ? rotateStrategy === "round-robin"
                 ? `Rotating through all ${proxyPools.length} active pools in order. State is in-memory (resets on restart).`

@@ -11,6 +11,7 @@
 // wreq-js is an optional dependency; when absent the caller keeps its native
 // fetch and stays subject to the gate rather than failing the request here.
 
+import crypto from "crypto";
 import { loadRuntimeDep } from "./lazyRuntime.js";
 
 // BoringSSL/Chrome-family cipher list the upstream accepts, in the order Bun
@@ -64,6 +65,25 @@ function normalizeProxyKey(proxyUrl) {
   }
 }
 
+function sessionCacheKey(proxyUrl) {
+  const baseKey = normalizeProxyKey(proxyUrl);
+  if (!baseKey) return "";
+  try {
+    const parsed = new URL(proxyUrl.trim());
+    if (parsed.username || parsed.password) {
+      const authHash = crypto
+        .createHash("sha256")
+        .update(`${parsed.username}:${parsed.password}`)
+        .digest("hex")
+        .slice(0, 12);
+      return `${baseKey}#${authHash}`;
+    }
+  } catch {
+    // Fall back to baseKey when URL parsing fails.
+  }
+  return baseKey;
+}
+
 async function buildSession(proxyUrl) {
   const wreq = await loadRuntimeDep("wreq-js");
   if (typeof wreq.createSession !== "function") {
@@ -80,7 +100,7 @@ async function buildSession(proxyUrl) {
 }
 
 async function loadSession(proxyUrl = "") {
-  const key = normalizeProxyKey(proxyUrl);
+  const key = sessionCacheKey(proxyUrl);
   if (!sessionsByProxy.has(key)) {
     if (sessionsByProxy.size >= SESSIONS_MAX) {
       // Evict oldest: a rotated-out pool identity should not hold connections.
@@ -98,11 +118,25 @@ async function loadSession(proxyUrl = "") {
   return sessionsByProxy.get(key);
 }
 
-/** Drop the cached session(s) so the next call builds a fresh one. */
-export function resetOpencodeTlsSession() {
+/**
+ * Drop cached wreq-js session(s) so the next call opens a brand-new TCP/TLS
+ * tunnel (and therefore a fresh exit IP on rotating residential proxies).
+ * When `proxyUrl` is provided, only that proxy's cached session is evicted.
+ */
+export function resetOpencodeTlsSession(proxyUrl = "") {
+  const raw = typeof proxyUrl === "string" ? proxyUrl.trim() : "";
+  if (raw) {
+    const key = sessionCacheKey(raw);
+    const existing = sessionsByProxy.get(key);
+    if (!existing) return false;
+    sessionsByProxy.delete(key);
+    existing?.then?.((session) => session.close?.()).catch(() => {});
+    return true;
+  }
   const pending = [...sessionsByProxy.values()];
   sessionsByProxy.clear();
   for (const promise of pending) promise?.then?.((session) => session.close?.()).catch(() => {});
+  return pending.length > 0;
 }
 
 /**
@@ -116,7 +150,14 @@ export function resetOpencodeTlsSession() {
  * selected proxy. wreq-js owns the transport, so no undici dispatcher is
  * involved. Omit it for the direct path.
  */
-export async function opencodeTlsFetch(url, init = {}, { signal, timeoutMs = DEFAULT_TIMEOUT_MS, proxyUrl = "" } = {}) {
+export async function opencodeTlsFetch(
+  url,
+  init = {},
+  { signal, timeoutMs = DEFAULT_TIMEOUT_MS, proxyUrl = "", forceFreshSession = false } = {}
+) {
+  if (forceFreshSession && proxyUrl) {
+    resetOpencodeTlsSession(proxyUrl);
+  }
   let session;
   try {
     session = await loadSession(proxyUrl);

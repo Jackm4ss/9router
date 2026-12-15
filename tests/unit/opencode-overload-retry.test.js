@@ -6,7 +6,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // Keep the retry loop under test in isolation: no network, no credentials.
-const { baseExecuteMock } = vi.hoisted(() => ({ baseExecuteMock: vi.fn() }));
+const { baseExecuteMock, resetOpencodeTlsSessionMock } = vi.hoisted(() => ({
+  baseExecuteMock: vi.fn(),
+  resetOpencodeTlsSessionMock: vi.fn(),
+}));
 
 vi.mock("../../open-sse/executors/base.js", () => ({
   BaseExecutor: class {
@@ -18,6 +21,7 @@ vi.mock("../../open-sse/executors/base.js", () => ({
 
 vi.mock("../../open-sse/services/opencodeTlsClient.js", () => ({
   opencodeTlsFetch: vi.fn(),
+  resetOpencodeTlsSession: resetOpencodeTlsSessionMock,
 }));
 
 const { OpenCodeExecutor, forgetOpencodeSession } = await import("../../open-sse/executors/opencode.js");
@@ -254,5 +258,56 @@ describe("OpenCodeExecutor session invalidation", () => {
   it("forgetOpencodeSession ignores ids it never minted", () => {
     expect(forgetOpencodeSession("ses_unknown")).toBe(false);
     expect(forgetOpencodeSession(undefined)).toBe(false);
+  });
+
+  it("rotates proxy tunnel and re-mints session on proxied 429 FreeUsageLimitError", async () => {
+    resetOpencodeTlsSessionMock.mockReset();
+    baseExecuteMock
+      .mockResolvedValueOnce(upstream(429, FREE_USAGE))
+      .mockResolvedValueOnce(upstream(200, "data: ok\n\n"));
+    const log = { info: vi.fn(), debug: vi.fn() };
+    const executor = new OpenCodeExecutor("opencode", {});
+    const proxyUrl = "socks5://res-any:secret@gate.example.com:1080";
+
+    const pending = executor.execute({
+      model: "deepseek-v4.1-flash-free",
+      body: { messages: [{ role: "user", content: "say OK" }] },
+      stream: true,
+      credentials: creds,
+      proxyOptions: { connectionProxyEnabled: true, connectionProxyUrl: proxyUrl },
+      log,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    const result = await pending;
+
+    expect(result.response.status).toBe(200);
+    expect(baseExecuteMock).toHaveBeenCalledTimes(2);
+    expect(resetOpencodeTlsSessionMock).toHaveBeenCalledWith(proxyUrl);
+    const [s1, s2] = baseExecuteMock.mock.calls.map(sessionOf);
+    expect(s1).toMatch(/^ses_/);
+    expect(s2).toMatch(/^ses_/);
+    expect(s2).not.toBe(s1);
+    expect(log.info).toHaveBeenCalledWith("PROXY", expect.stringContaining("rotating proxy tunnel"));
+  });
+
+  it("caps proxied 429 FreeUsageLimitError rotations at 3 retries (4 total attempts)", async () => {
+    resetOpencodeTlsSessionMock.mockReset();
+    baseExecuteMock.mockImplementation(async () => upstream(429, FREE_USAGE));
+    const executor = new OpenCodeExecutor("opencode", {});
+    const proxyUrl = "socks5://res-any:secret@gate.example.com:1080";
+
+    const pending = executor.execute({
+      model: "deepseek-v4.1-flash-free",
+      body: { messages: [{ role: "user", content: "say OK" }] },
+      stream: true,
+      credentials: creds,
+      proxyOptions: { connectionProxyEnabled: true, connectionProxyUrl: proxyUrl },
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    const result = await pending;
+
+    expect(result.response.status).toBe(429);
+    expect(baseExecuteMock).toHaveBeenCalledTimes(4);
+    expect(resetOpencodeTlsSessionMock).toHaveBeenCalledTimes(4);
   });
 });
