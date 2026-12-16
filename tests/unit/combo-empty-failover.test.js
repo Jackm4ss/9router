@@ -394,4 +394,31 @@ describe("combo fall-through per client format (real combo.js + streaming pipeli
       expect(out).toContain('"reason":"content_filter"');
     });
   });
+
+  it("streams a single-model combo immediately without waiting for empty-peek buffering", async () => {
+    // Frame 0 (reasoning) arrives immediately; frame 1 (content) is delayed 5s.
+    // On a 1-model combo there is no fallback seat, so reasoning must flow at once
+    // instead of blocking behind EMPTY_PEEK_DEADLINE_MS (45s).
+    const res = await handleComboChat({
+      body: { messages: [{ role: "user", content: "hi" }] },
+      models: ["openai/m0"],
+      handleSingleModel: async (_b, m) => new Response(
+        sseStream([ROLE, REASONING, CONTENT, STOP, DONE], [0, 0, 5000, 0, 0]),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } }
+      ),
+      log: LOG,
+      comboName: `single-${Math.random()}`,
+      comboStrategy: "fallback",
+    });
+
+    const reader = res.body.getReader();
+    const t0 = Date.now();
+    const first = await reader.read();
+    const second = await reader.read();
+    const elapsed = Date.now() - t0;
+    await reader.cancel();
+
+    expect(elapsed).toBeLessThan(1000);
+    expect(dec.decode(first.value) + dec.decode(second.value)).toContain("thinking...");
+  });
 });

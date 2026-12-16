@@ -42,6 +42,174 @@ const OPENCODE_OVERLOAD_RE = /overloaded/i;
 const OPENCODE_PROXY_SESSION_RETRIES = 3;
 const OPENCODE_PROXY_ROTATE_BASE_MS = 250;
 
+// Seamless mid-stream continuation: if an OpenCode Chat Completions SSE stream
+// drops mid-thought or mid-output (e.g. rotating residential proxy killing HTTP
+// tunnels every ~30s with broken pipe), preserve the already-streamed
+// reasoning/content tail, reset the dead tunnel, and seamlessly resume on a
+// fresh upstream stream so the client never loses reasoning or loops from zero.
+const OPENCODE_MAX_STREAM_RESUMES = 8;
+const OPENCODE_RESUME_TAIL_CHARS = 10000;
+const OPENCODE_RESUME_ACC_CAP = 20000;
+
+function appendCapped(current, delta, cap = OPENCODE_RESUME_ACC_CAP) {
+  if (!delta) return current;
+  const next = current + delta;
+  return next.length > cap ? next.slice(-cap) : next;
+}
+
+function buildContinuationBody(originalBody, accReasoning, accContent) {
+  const baseMessages = Array.isArray(originalBody?.messages) ? originalBody.messages : [];
+  const hasContent = accContent.trim().length > 0;
+  const checkpoint = hasContent
+    ? accContent.slice(-OPENCODE_RESUME_TAIL_CHARS)
+    : `[Previous reasoning before connection drop — already completed, do not repeat]:\n${accReasoning.slice(-OPENCODE_RESUME_TAIL_CHARS)}`;
+  const prompt = hasContent
+    ? "Continue outputting directly from the exact point where the stream cut off. Do not repeat text you already wrote."
+    : "The upstream connection dropped mid-thought right after the reasoning above. Do NOT restart thinking from scratch or repeat your previous reasoning. Continue directly from where your thought left off and produce your final response or tool calls.";
+
+  return {
+    ...originalBody,
+    messages: [
+      ...baseMessages,
+      { role: "assistant", content: checkpoint },
+      { role: "user", content: prompt },
+    ],
+  };
+}
+
+function wrapResumableOpencodeStream(initialResponse, { args, getActiveProxyUrl, openContinuation }) {
+  const ct = String(initialResponse?.headers?.get?.("content-type") || "").toLowerCase();
+  if (
+    initialResponse?.status !== 200
+    || !ct.includes("text/event-stream")
+    || !initialResponse.body
+    || !Array.isArray(args?.body?.messages)
+  ) {
+    return initialResponse;
+  }
+
+  let accReasoning = "";
+  let accContent = "";
+  let sawToolCalls = false;
+  let sawFinish = false;
+  let resumeCount = 0;
+  let activeReader = initialResponse.body.getReader();
+
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let sseBuffer = "";
+
+  const inspectChunk = (chunk) => {
+    sseBuffer += decoder.decode(chunk, { stream: true });
+    const lines = sseBuffer.split("\n");
+    sseBuffer = lines.pop() || "";
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (payload === "[DONE]") {
+        sawFinish = true;
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(payload);
+        const choice = parsed?.choices?.[0];
+        if (!choice) continue;
+        if (choice.finish_reason) sawFinish = true;
+        const delta = choice.delta;
+        if (!delta) continue;
+        if (typeof delta.reasoning_content === "string") {
+          accReasoning = appendCapped(accReasoning, delta.reasoning_content);
+        } else if (typeof delta.reasoning === "string") {
+          accReasoning = appendCapped(accReasoning, delta.reasoning);
+        }
+        if (typeof delta.content === "string") {
+          accContent = appendCapped(accContent, delta.content);
+        }
+        if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+          sawToolCalls = true;
+        }
+      } catch {
+        // Ignore partial or non-JSON SSE lines.
+      }
+    }
+  };
+
+  const canResume = () => (
+    !sawFinish
+    && !sawToolCalls
+    && !args.signal?.aborted
+    && resumeCount < OPENCODE_MAX_STREAM_RESUMES
+    && (accReasoning.length > 0 || accContent.length > 0)
+  );
+
+  const tryOpenNextLeg = async (reason) => {
+    resumeCount++;
+    const activeProxyUrl = getActiveProxyUrl();
+    if (activeProxyUrl && typeof resetOpencodeTlsSession === "function") {
+      resetOpencodeTlsSession(activeProxyUrl);
+    }
+    args.log?.info?.(
+      "STREAM",
+      `OpenCode stream interrupted (${reason}; reasoning=${accReasoning.length}c, content=${accContent.length}c); seamlessly resuming (${resumeCount}/${OPENCODE_MAX_STREAM_RESUMES})`
+    );
+    const nextBody = buildContinuationBody(args.body, accReasoning, accContent);
+    const nextResult = await openContinuation(nextBody);
+    const nextRes = nextResult?.response;
+    if (nextRes?.status === 200 && nextRes.body) {
+      sseBuffer = "";
+      activeReader = nextRes.body.getReader();
+      return true;
+    }
+    nextRes?.body?.cancel?.().catch?.(() => {});
+    return false;
+  };
+
+  const resumableStream = new ReadableStream({
+    async pull(controller) {
+      while (true) {
+        try {
+          const { done, value } = await activeReader.read();
+          if (done) {
+            if (canResume()) {
+              const resumed = await tryOpenNextLeg("premature EOF");
+              if (resumed) continue;
+            }
+            controller.close();
+            return;
+          }
+          inspectChunk(value);
+          controller.enqueue(value);
+          return;
+        } catch (err) {
+          if (args.signal?.aborted) {
+            controller.error(err);
+            return;
+          }
+          if (canResume()) {
+            try {
+              const resumed = await tryOpenNextLeg(err?.message || "connection lost");
+              if (resumed) continue;
+            } catch {
+              // Fall through and surface the original stream error.
+            }
+          }
+          controller.error(err);
+          return;
+        }
+      }
+    },
+    async cancel(reason) {
+      try { await activeReader?.cancel?.(reason); } catch { /* ignore */ }
+    },
+  });
+
+  return new Response(resumableStream, {
+    status: initialResponse.status,
+    statusText: initialResponse.statusText,
+    headers: initialResponse.headers,
+  });
+}
+
 /**
  * Classify a gated free-lane rejection:
  * - "overload": transient 429 load shedding, worth retrying.
@@ -472,86 +640,102 @@ export class OpenCodeExecutor extends BaseExecutor {
   // URL through when one is). Fail-open: without wreq-js the request still goes
   // out on native fetch instead of erroring here.
   async execute(args) {
-    let credentials = this.prepareRequestCredentials(args);
     let lastProxyUrl = "";
-    const directFetch = (url, options, proxyUrl) => {
-      lastProxyUrl = proxyUrl || "";
-      return opencodeTlsFetch(url, {
-        method: options.method,
-        headers: options.headers,
-        body: options.body,
-      }, {
-        signal: options.signal,
-        proxyUrl,
-        forceFreshSession: Boolean(options.forceFreshSocket),
-      });
+    const getActiveProxyUrl = () => (
+      lastProxyUrl
+      || (args.proxyOptions?.connectionProxyEnabled && args.proxyOptions?.connectionProxyUrl
+        ? args.proxyOptions.connectionProxyUrl
+        : "")
+    );
+
+    const executeLeg = async (legArgs) => {
+      let credentials = this.prepareRequestCredentials(legArgs);
+      const directFetch = (url, options, proxyUrl) => {
+        lastProxyUrl = proxyUrl || "";
+        return opencodeTlsFetch(url, {
+          method: options.method,
+          headers: options.headers,
+          body: options.body,
+        }, {
+          signal: options.signal,
+          proxyUrl,
+          forceFreshSession: Boolean(options.forceFreshSocket),
+        });
+      };
+      // wreq-js tunnels the proxy itself; adapters that cannot must stay on undici.
+      directFetch.proxyCapable = true;
+      const run = () => super.execute({ ...legArgs, credentials, directFetch });
+
+      // The free lane sheds load with 429 "The inference service is overloaded.
+      // Please try again later." even after the request passes the TLS gate, and
+      // the OpenCode CLI retries it. Match that behaviour here: inspect a clone of
+      // the body (a stream, so never read the original), retry transient overloads
+      // with backoff, rotate pinned proxy tunnels on 429/403 FreeUsageLimitError
+      // when a proxy is active, and hand back every other response untouched.
+      let overloadAttempts = 0;
+      let proxyRotations = 0;
+      for (;;) {
+        const result = await run();
+        const rejection = await classifyRejection(result?.response);
+        if (rejection === "session") {
+          // A client-supplied native session is not ours to replace; this only
+          // drops ids we minted, so the next request starts on a fresh one.
+          const droppedSession = forgetOpencodeSession(credentials[SESSION_FIELD]);
+          const activeProxyUrl = getActiveProxyUrl();
+          const isProxied = Boolean(activeProxyUrl || result?.response?.headers?.get?.("x-9r-proxy-via"));
+
+          if (isProxied) {
+            // Drop the cached wreq-js session so the next attempt opens a fresh
+            // TCP/SOCKS5 tunnel (fresh exit IP on rotating residential proxies).
+            if (typeof resetOpencodeTlsSession === "function") {
+              resetOpencodeTlsSession(activeProxyUrl || undefined);
+            }
+            if (proxyRotations < OPENCODE_PROXY_SESSION_RETRIES && !legArgs.signal?.aborted) {
+              proxyRotations++;
+              result.response.body?.cancel?.().catch?.(() => {});
+              credentials = this.prepareRequestCredentials(legArgs);
+              legArgs.log?.info?.(
+                "PROXY",
+                `OpenCode ${result.response.status}: rotating proxy tunnel & session (${proxyRotations}/${OPENCODE_PROXY_SESSION_RETRIES})`
+              );
+              await sleep(OPENCODE_PROXY_ROTATE_BASE_MS + Math.random() * 150, legArgs.signal);
+              if (legArgs.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+              continue;
+            }
+          }
+
+          if (droppedSession) {
+            legArgs.log?.debug?.("SESSION", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);
+          }
+          return result;
+        }
+        if (rejection === "overload") {
+          overloadAttempts++;
+        }
+        // A disconnected client should not keep the retry loop (and the free lane)
+        // busy for another ~20 s.
+        if (rejection !== "overload" || overloadAttempts >= OPENCODE_OVERLOAD_ATTEMPTS || legArgs.signal?.aborted) {
+          return result;
+        }
+        // Release the discarded 429 instead of leaving its stream half-read.
+        result.response.body?.cancel?.().catch?.(() => {});
+        legArgs.log?.debug?.("RETRY", `OpenCode free lane overloaded, retry ${overloadAttempts}/${OPENCODE_OVERLOAD_ATTEMPTS - 1}`);
+        const backoff = Math.min(OPENCODE_OVERLOAD_BASE_MS * overloadAttempts, OPENCODE_OVERLOAD_MAX_MS);
+        await sleep(backoff + Math.random() * 250, legArgs.signal);
+        // Aborted mid-backoff: surface it the way a disconnect during the fetch does.
+        if (legArgs.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+      }
     };
-    // wreq-js tunnels the proxy itself; adapters that cannot must stay on undici.
-    directFetch.proxyCapable = true;
-    const run = () => super.execute({ ...args, credentials, directFetch });
 
-    // The free lane sheds load with 429 "The inference service is overloaded.
-    // Please try again later." even after the request passes the TLS gate, and
-    // the OpenCode CLI retries it. Match that behaviour here: inspect a clone of
-    // the body (a stream, so never read the original), retry transient overloads
-    // with backoff, rotate pinned proxy tunnels on 429/403 FreeUsageLimitError
-    // when a proxy is active, and hand back every other response untouched.
-    let overloadAttempts = 0;
-    let proxyRotations = 0;
-    for (;;) {
-      const result = await run();
-      const rejection = await classifyRejection(result?.response);
-      if (rejection === "session") {
-        // A client-supplied native session is not ours to replace; this only
-        // drops ids we minted, so the next request starts on a fresh one.
-        const droppedSession = forgetOpencodeSession(credentials[SESSION_FIELD]);
-        const activeProxyUrl = lastProxyUrl
-          || (args.proxyOptions?.connectionProxyEnabled && args.proxyOptions?.connectionProxyUrl
-            ? args.proxyOptions.connectionProxyUrl
-            : "");
-        const isProxied = Boolean(activeProxyUrl || result?.response?.headers?.get?.("x-9r-proxy-via"));
-
-        if (isProxied) {
-          // Drop the cached wreq-js session so the next attempt opens a fresh
-          // TCP/SOCKS5 tunnel (fresh exit IP on rotating residential proxies).
-          if (typeof resetOpencodeTlsSession === "function") {
-            resetOpencodeTlsSession(activeProxyUrl || undefined);
-          }
-          if (proxyRotations < OPENCODE_PROXY_SESSION_RETRIES && !args.signal?.aborted) {
-            proxyRotations++;
-            result.response.body?.cancel?.().catch?.(() => {});
-            credentials = this.prepareRequestCredentials(args);
-            args.log?.info?.(
-              "PROXY",
-              `OpenCode ${result.response.status}: rotating proxy tunnel & session (${proxyRotations}/${OPENCODE_PROXY_SESSION_RETRIES})`
-            );
-            await sleep(OPENCODE_PROXY_ROTATE_BASE_MS + Math.random() * 150, args.signal);
-            if (args.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
-            continue;
-          }
-        }
-
-        if (droppedSession) {
-          args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);
-        }
-        return result;
-      }
-      if (rejection === "overload") {
-        overloadAttempts++;
-      }
-      // A disconnected client should not keep the retry loop (and the free lane)
-      // busy for another ~20 s.
-      if (rejection !== "overload" || overloadAttempts >= OPENCODE_OVERLOAD_ATTEMPTS || args.signal?.aborted) {
-        return result;
-      }
-      // Release the discarded 429 instead of leaving its stream half-read.
-      result.response.body?.cancel?.().catch?.(() => {});
-      args.log?.debug?.("RETRY", `OpenCode free lane overloaded, retry ${overloadAttempts}/${OPENCODE_OVERLOAD_ATTEMPTS - 1}`);
-      const backoff = Math.min(OPENCODE_OVERLOAD_BASE_MS * overloadAttempts, OPENCODE_OVERLOAD_MAX_MS);
-      await sleep(backoff + Math.random() * 250, args.signal);
-      // Aborted mid-backoff: surface it the way a disconnect during the fetch does.
-      if (args.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+    const result = await executeLeg(args);
+    if (!isResponsesModel(args.model) && !isMessagesModel(args.model) && result?.response) {
+      result.response = wrapResumableOpencodeStream(result.response, {
+        args,
+        getActiveProxyUrl,
+        openContinuation: (continuationBody) => executeLeg({ ...args, body: continuationBody }),
+      });
     }
+    return result;
   }
 
   // Free tier moved from /zen/v1 to /inference/v1 (OpenCode v2); /zen/v1 now

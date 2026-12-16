@@ -6,6 +6,7 @@ const path = require("path");
 const dns = require("dns");
 const { promisify } = require("util");
 const { execSync } = require("child_process");
+const zlib = require("zlib");
 const { log, err, dumpRequest, createResponseDumper, clearDumpDir } = require("./logger");
 const { IS_DEV, LSOF_BIN, TARGET_HOSTS, URL_PATTERNS, MODEL_SYNONYMS, MODEL_PATTERNS, MODEL_NO_MAP, getToolForHost, isChatRequest, extractModel } = require("./config");
 const { DATA_DIR, MITM_DIR } = require("./paths");
@@ -292,6 +293,25 @@ async function passthroughHttps(req, res, bodyBuffer, headers, targetHost, onRes
 
 // ── Request handler ───────────────────────────────────────────
 
+const MITM_TRACE_FILE = path.join(DATA_DIR, "logs", "mitm", "trace.log");
+function appendMitmTrace(line) {
+  try {
+    fs.mkdirSync(path.dirname(MITM_TRACE_FILE), { recursive: true });
+    fs.appendFileSync(MITM_TRACE_FILE, `[${new Date().toISOString()}] ${line}\n`, "utf8");
+  } catch { /* best effort */ }
+}
+
+function decodeRequestBodyIfNeeded(bodyBuffer, headers) {
+  const enc = String(headers?.["content-encoding"] || "").toLowerCase();
+  if (!enc || !bodyBuffer || bodyBuffer.length === 0) return bodyBuffer;
+  try {
+    if (enc.includes("gzip")) return zlib.gunzipSync(bodyBuffer);
+    if (enc.includes("br")) return zlib.brotliDecompressSync(bodyBuffer);
+    if (enc.includes("deflate")) return zlib.inflateSync(bodyBuffer);
+  } catch { /* keep raw */ }
+  return bodyBuffer;
+}
+
 const server = https.createServer(sslOptions, async (req, res) => {
   try {
     if (req.url === "/_mitm_health") {
@@ -320,7 +340,8 @@ const server = https.createServer(sslOptions, async (req, res) => {
       return handlers[tool].intercept(req, res, bodyBuffer, null, passthrough);
     }
 
-    const model = extractModel(req.url, bodyBuffer);
+    const decodedBody = decodeRequestBodyIfNeeded(bodyBuffer, req.headers);
+    const model = extractModel(req.url, decodedBody);
 
     // Intentional passthrough: some models must never be re-routed (e.g. Antigravity
     // tab-autocomplete) so latency-critical inline completion stays native. Silent — this
@@ -331,10 +352,16 @@ const server = https.createServer(sslOptions, async (req, res) => {
 
     const mappedModel = getMappedModel(tool, model);
     if (!mappedModel) {
+      const msg = `${tool} PASSTHROUGH | host=${req.headers.host} | url=${req.url} | enc=${req.headers["content-encoding"] || "none"} | model=${model || "null"}`;
+      log(msg);
+      appendMitmTrace(msg);
       return passthrough(req, res, bodyBuffer);
     }
 
-    return handlers[tool].intercept(req, res, bodyBuffer, mappedModel, passthrough);
+    const msg = `${tool} INTERCEPT | host=${req.headers.host} | url=${req.url} | model=${model} -> ${mappedModel}`;
+    log(msg);
+    appendMitmTrace(msg);
+    return handlers[tool].intercept(req, res, decodedBody, mappedModel, passthrough);
   } catch (e) {
     err(`Unhandled error: ${e.message}`);
     if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json" });

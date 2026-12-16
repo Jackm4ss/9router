@@ -310,4 +310,103 @@ describe("OpenCodeExecutor session invalidation", () => {
     expect(baseExecuteMock).toHaveBeenCalledTimes(4);
     expect(resetOpencodeTlsSessionMock).toHaveBeenCalledTimes(4);
   });
+
+  it("seamlessly resumes a mid-thought SSE stream drop without losing reasoning", async () => {
+    resetOpencodeTlsSessionMock.mockReset();
+    const enc = new TextEncoder();
+    let leg1Pulls = 0;
+    const firstLegStream = new ReadableStream({
+      pull(controller) {
+        if (leg1Pulls++ === 0) {
+          controller.enqueue(enc.encode(
+            'data: {"id":"1","choices":[{"index":0,"delta":{"reasoning_content":"Step 1: design updateArc(now)..."}}]}\n\n'
+          ));
+          return;
+        }
+        controller.error(new Error("socket hang up"));
+      },
+    });
+    const secondLegStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(enc.encode(
+          'data: {"id":"2","choices":[{"index":0,"delta":{"content":"Done! Here is the code."},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+        ));
+        controller.close();
+      },
+    });
+
+    baseExecuteMock
+      .mockResolvedValueOnce({
+        response: new Response(firstLegStream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+      })
+      .mockResolvedValueOnce({
+        response: new Response(secondLegStream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+      });
+
+    const log = { info: vi.fn(), debug: vi.fn() };
+    const executor = new OpenCodeExecutor("opencode", {});
+    const proxyUrl = "socks5://res-any:secret@gate.example.com:1080";
+    const result = await executor.execute({
+      model: "deepseek-v4.1-flash-free",
+      body: { messages: [{ role: "user", content: "build arc" }], reasoning_effort: "max" },
+      stream: true,
+      credentials: creds,
+      proxyOptions: { connectionProxyEnabled: true, connectionProxyUrl: proxyUrl },
+      log,
+    });
+
+    const text = await result.response.text();
+    expect(text).toContain("Step 1: design updateArc(now)...");
+    expect(text).toContain("Done! Here is the code.");
+    expect(text).toContain("[DONE]");
+    expect(baseExecuteMock).toHaveBeenCalledTimes(2);
+    expect(resetOpencodeTlsSessionMock).toHaveBeenCalledWith(proxyUrl);
+
+    const continuationMessages = baseExecuteMock.mock.calls[1][0].body.messages;
+    expect(continuationMessages.at(-2).role).toBe("assistant");
+    expect(continuationMessages.at(-2).content).toContain("Step 1: design updateArc(now)...");
+    expect(continuationMessages.at(-1).role).toBe("user");
+    expect(continuationMessages.at(-1).content).toMatch(/Do NOT restart thinking/i);
+    expect(baseExecuteMock.mock.calls[1][0].body.reasoning_effort).toBe("max");
+    expect(log.info).toHaveBeenCalledWith("STREAM", expect.stringContaining("seamlessly resuming (1/8)"));
+  });
+
+  it("does not auto-resume after tool_calls have already started streaming", async () => {
+    const enc = new TextEncoder();
+    let pulls = 0;
+    const brokenToolStream = new ReadableStream({
+      pull(controller) {
+        if (pulls++ === 0) {
+          controller.enqueue(enc.encode(
+            'data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"write","arguments":"{\\"a"}}]}}]}\n\n'
+          ));
+          return;
+        }
+        controller.error(new Error("socket hang up"));
+      },
+    });
+    baseExecuteMock.mockResolvedValueOnce({
+      response: new Response(brokenToolStream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      }),
+    });
+
+    const executor = new OpenCodeExecutor("opencode", {});
+    const result = await executor.execute({
+      model: "deepseek-v4.1-flash-free",
+      body: { messages: [{ role: "user", content: "write file" }] },
+      stream: true,
+      credentials: creds,
+    });
+
+    await expect(result.response.text()).rejects.toThrow("socket hang up");
+    expect(baseExecuteMock).toHaveBeenCalledTimes(1);
+  });
 });

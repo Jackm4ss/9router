@@ -36,7 +36,12 @@ const OPENCODE_CIPHER_LIST = [
   "AES256-SHA",
 ].join(":");
 
-const DEFAULT_TIMEOUT_MS = 120000;
+// Long reasoning models (e.g. deepseek-v4.1-flash-free(max)) can stream for
+// 10+ minutes. Keep wreq-js's request timeout generous and let 9Router's own
+// per-chunk STREAM_STALL_TIMEOUT_MS watchdog handle dead streams.
+const DEFAULT_TIMEOUT_MS = 900000;
+const HTTP2_KEEPALIVE_INTERVAL_MS = 15000;
+const HTTP2_KEEPALIVE_TIMEOUT_MS = 30000;
 
 // A wreq-js session pins one proxy at creation ("Session proxy cannot be
 // changed after creation"), so the cache must be keyed by proxy URL: a proxy
@@ -90,7 +95,16 @@ async function buildSession(proxyUrl) {
     throw new Error("wreq-js runtime is missing createSession");
   }
   const session = await wreq.createSession({
-    emulation: { tlsOptions: { cipherList: OPENCODE_CIPHER_LIST } },
+    emulation: {
+      tlsOptions: { cipherList: OPENCODE_CIPHER_LIST },
+      // Send HTTP/2 PING frames every 15s so residential proxy gateways and NAT
+      // routers do not silently drop long-running reasoning streams mid-thought.
+      http2Options: {
+        keepAliveInterval: HTTP2_KEEPALIVE_INTERVAL_MS,
+        keepAliveTimeout: HTTP2_KEEPALIVE_TIMEOUT_MS,
+        keepAliveWhileIdle: true,
+      },
+    },
     // wreq-js natively tunnels http/https/socks5 proxies at the transport
     // layer, so the impersonated TLS handshake still happens through the
     // proxy — not next to it.
